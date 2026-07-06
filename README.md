@@ -1,0 +1,309 @@
+# nuscenes_random_insert
+
+这个目录是放在 `0_test` 根下的一份 nuScenes 随机插入整理工程，对应目标数据集：
+
+- `output/random_insert_v003_rgb_composite_multicam`
+
+它不是链接入口，而是把这条生成链会用到的脚本、文档、关键输出都直接复制到这里。
+
+## 目录结构
+
+- `src/`
+  - 这条 v003 生成链会用到的脚本副本
+  - 默认路径已经改到这份复制版布局
+- `output/`
+  - `random_insert_dataset_v001_render40`
+  - `random_insert_dataset_v003_rgb_composite_scaled_allcams`
+  - `random_insert_v003_rgb_composite_multicam`
+- `md/`
+  - 相关说明文档副本
+  - 以及补充的 `V003_GENERATION_CHAIN.md`
+
+## 数据位置
+
+nuScenes / gs_para / affine 相关数据副本放在：
+
+- `/home/yifan/0_test/00_dataset/vehicle_asset_replay/nuscenes_f050_random_insert_v003_rgb_composite_multicam_build_data`
+
+里面包含这条链需要的场景数据：
+
+- `gs_para/`
+- `nusences_generalization/`
+- `v1.0-trainval/`
+
+车辆资产现在使用独立资产目录：
+
+- `/home/yifan/0_test/00_dataset/self/Gauss_Vehicle_Assets/vehicle_assets`
+- 默认 manifest：`/home/yifan/0_test/00_dataset/self/Gauss_Vehicle_Assets/vehicle_assets/asset_manifest.json`
+
+## 这份副本覆盖的链路
+
+1. 复用 `output/random_insert_dataset_v001_render40` 的 placement
+2. 生成六相机 `output/random_insert_dataset_v003_rgb_composite_scaled_allcams`
+3. 只对车辆层做 affine
+4. 打包成最终 `output/random_insert_v003_rgb_composite_multicam`
+
+详细链路见：
+
+- `md/V003_GENERATION_CHAIN.md`
+
+
+# nuscenes_random_insert
+
+这个项目用于把外部车辆资产随机插入到 nuScenes 风格的多相机道路场景里，并导出成可直接使用的 camera-only 数据集。
+
+核心思路是：
+
+1. 基于 `gs_para` 场景相机、位姿和动态掩码，在道路可用区域里自动挑选若干插入位置。
+2. 使用 Gaussian Splatting 车辆资产，把车辆渲染到 6 路相机图像中。
+3. 对车辆层做 affine 风格适配，让插入结果和原始图像更一致。
+4. 把渲染结果整理成 nuScenes 风格的数据目录、`sample_data.json`、`sample_annotation.json` 和预览视频。
+
+## 这个项目现在主要在做什么
+
+当前主线任务是“随机插车数据生成”，也就是：
+
+- 从资产清单里选一批可用车辆资产。
+- 在场景中自动找位置，尽量避免不合理插入。
+- 生成六相机同步的 RGB 合成图。
+- 构建一套新的多相机 synthetic 数据集。
+
+当前的 grounded 版本已经加入了比较实用但不追求特别严格的放置约束：
+
+- 尽量不和自车轨迹相撞。
+- 尽量不和场景中已有车辆重叠。
+- 用场景中已有车辆的横向分布，启发式约束插入车不要明显顶到建筑/路外。
+- 允许轻微接触，不做特别硬的几何碰撞判定。
+
+## 主流程
+
+当前最常用的入口脚本是：
+
+- `scripts/run_random_insert_v004_all_assets_random_grounded.sh`
+
+它会顺序完成下面几步：
+
+1. 在 `CAM_FRONT` 上选插入位置并渲染。
+2. 复用同一份 `placement_selection.json` 到其余 5 个相机。
+3. 对车辆层应用 affine 适配。
+4. 构建最终的 nuScenes 风格多相机数据集。
+5. 输出预览视频、渲染摘要和最终 `v1.0-trainval/*.json`。
+
+## 关键脚本
+
+- `src/render_gs_para_insert_multi_vehicle_sequence.py`
+  负责多车插入的候选点生成、约束筛选、6 相机渲染摘要输出。
+
+- `src/apply_vehicle_layer_affine_to_multicam_outputs.py`
+  负责只对车辆层做 affine 风格对齐。
+
+- `src/build_multicam_render_affine_dataset.py`
+  负责把多相机渲染结果整理成最终数据集。
+
+- `scripts/run_random_insert_v004_all_assets_random_grounded.sh`
+  负责把上面几个步骤串起来，作为当前主入口。
+
+## 主要输入
+
+- `gs_para` 场景数据
+  包含图像、相机内外参、激光雷达位姿、动态掩码等。
+
+- 车辆资产清单
+  例如：
+  `output/asset_manifest_13_665F_gs0p5x.json`
+
+  清单里会记录：
+
+- 资产 `ply/glb` 路径
+- 资产缩放倍率
+- Gaussian 缩放倍率
+- 针对个别资产的地面偏移修正
+
+## 当前默认输出
+
+渲染中间结果一般在：
+
+- `output/.../random_insert_dataset_v004_all_assets_random_grounded*/`
+
+最终多相机数据集一般在：
+
+- `output/.../random_insert_v004_all_assets_random_grounded_rgb_composite_multicam*/`
+
+最终目录里通常会包含：
+
+- `samples/CAM_*/*.jpg`
+- `v1.0-trainval/*.json`
+- `preview/*.mp4`
+- `render_summaries/CAM_*.json`
+- `generation_summary.json`
+
+## 当前脚本常用参数
+
+`scripts/run_random_insert_v004_all_assets_random_grounded.sh` 支持用环境变量改配置，常用项包括：
+
+- `PY`
+- `MANIFEST`
+- `RENDER`
+- `OUT`
+- `SEED`
+- `FPS`
+- `NUM_INSERTIONS`
+- `PLACEMENT_POLICY`
+- `TOP_K`
+- `MIN_INSERT_CLEARANCE`
+- `MAX_INSERT_BBOX_IOU`
+- `PRUNE_DATASET_EXTRAS`
+
+示例：
+
+```bash
+RENDER=output/20260703/random_insert_dataset_v004_all_assets_random_grounded_fix \
+OUT=output/20260703/random_insert_v004_all_assets_random_grounded_rgb_composite_multicam_fix \
+scripts/run_random_insert_v004_all_assets_random_grounded.sh
+```
+
+## 批量生成 10 个 sample
+
+新增入口：
+
+- `scripts/run_random_insert_batch_10.sh`
+
+这个 batch runner 会复用当前 grounded 主流程，对每个 sample：
+
+1. 从同一个 `gs_para` 场景和同一个 `MANIFEST` 出发。
+2. 使用 `seed_i = BASE_SEED + i` 生成不同随机插车结果。
+3. 不同 seed 会让 `shuffle-assets` 和 `random_top_k` 放置结果都变化，所以车辆组合和插入位置都会变化。
+4. 如果不传 `NUM_INSERTIONS`，则每个 sample 的插入辆数会在 `MIN_INSERTIONS` 到 `MAX_INSERTIONS` 之间随机。
+5. 分别输出独立的 `render/` 和 `dataset/`。
+6. 在 `BATCH_ROOT/batch_summary.json` 汇总所有 sample 的 seed、路径和插入摘要。
+
+常用环境变量：
+
+- `BATCH_SIZE`
+- `BASE_SEED`
+- `BATCH_ROOT`
+- `MANIFEST`
+- `NUM_INSERTIONS`
+- `MIN_INSERTIONS`
+- `MAX_INSERTIONS`
+- `FPS`
+- `PLACEMENT_POLICY`
+- `TOP_K`
+- `MIN_INSERT_CLEARANCE`
+- `MAX_INSERT_BBOX_IOU`
+
+默认目录结构类似：
+
+```text
+output/samples
+├── sample_000/
+│   ├── render/
+│   └── dataset/
+├── sample_001/
+│   ├── render/
+│   └── dataset/
+...
+└── batch_summary.json
+```
+
+其中每个 `dataset/` 内仍保持当前 nuScenes 风格结构：
+
+- `samples/CAM_*/*.jpg`
+- `v1.0-trainval/*.json`
+- `generation_summary.json`
+
+默认 `PRUNE_DATASET_EXTRAS=1`，也就是 batch 完成并写好 `batch_summary.json` 之后，会自动删掉每个 `dataset/` 里的：
+
+- `preview/`
+- `README.md`
+- `render_summaries/`
+
+另外，batch 入口现在默认还会：
+
+- 用 `BUILD_SKIP_PREVIEW_ASSETS=1` 跳过生成 `dataset/preview/`
+- 用 `BUILD_SKIP_RENDER_SUMMARIES=1` 跳过生成 `dataset/render_summaries/`
+- 用 `BUILD_SKIP_README=1` 跳过生成 `dataset/README.md`
+- 用 `KEEP_RENDER=0` 在 sample 完成后自动删掉 `sample_XXX/render/`
+
+也就是说，默认最终只保留：
+
+- `generation_summary.json`
+- `samples/`
+- `v1.0-trainval/`
+
+最小运行命令：
+
+```bash
+BATCH_SIZE=10 \
+BASE_SEED=42 \
+NUM_INSERTIONS=8 \
+MANIFEST=output/asset_manifest_13_665F_gs0p5x.json \
+BATCH_ROOT=output/20260703/batch_random_insert_10 \
+scripts/run_random_insert_batch_10.sh
+```
+
+如果你希望每个 sample 的车辆数量也随机，可以不传 `NUM_INSERTIONS`，改用：
+
+```bash
+BATCH_SIZE=10 \
+BASE_SEED=42 \
+MIN_INSERTIONS=2 \
+MAX_INSERTIONS=8 \
+MANIFEST=output/asset_manifest_13_665F_gs0p5x.json \
+BATCH_ROOT=output/20260703/batch_random_insert_10_random_count \
+scripts/run_random_insert_batch_10.sh
+```
+
+如果你想像这次排查遮挡/抖动问题一样保留中间结果，可以显式打开：
+
+```bash
+KEEP_RENDER=1 \
+BUILD_SKIP_PREVIEW_ASSETS=0 \
+BUILD_SKIP_RENDER_SUMMARIES=0 \
+BUILD_SKIP_README=0 \
+PRUNE_DATASET_EXTRAS=0 \
+BATCH_SIZE=3 \
+BASE_SEED=52 \
+MIN_INSERTIONS=2 \
+MAX_INSERTIONS=8 \
+MANIFEST=output/asset_manifest_13_665F_gs0p5x.json \
+BATCH_ROOT=output/20260703/batch_random_insert_3_inspect_seed52 \
+scripts/run_random_insert_batch_10.sh
+```
+
+## 合并 batch 样本
+
+如果你要把同一个 batch 里的多个 `sample_XXX/dataset` 合并成一个新的训练集，不能只拼接图片和 JSON，因为这些 sample 默认会复用同一套：
+
+- `samples/CAM_*/*.jpg` 文件名
+- `scene/sample/sample_data/ego_pose/instance/sample_annotation` token
+
+当前已经提供合并入口：
+
+- `scripts/merge_random_insert_batch_10.sh`
+
+它会做两件事：
+
+1. 把每张图重命名成 `sample_XXX__原文件名.jpg`
+2. 把相关 token 全部重写，避免和同 batch 其他 sample 冲突
+
+示例：
+
+```bash
+BATCH_ROOT=output/20260703/batch_random_insert_10 \
+OUT=output/20260703/batch_random_insert_10_merged \
+scripts/merge_random_insert_batch_10.sh
+```
+
+默认图片命名规则：
+
+```text
+samples/CAM_FRONT/sample_000__n008-...jpg
+samples/CAM_BACK/sample_007__n008-...jpg
+```
+
+合并后的目录会包含：
+
+- `samples/CAM_*/*.jpg`
+- `v1.0-trainval/*.json`
+- `merge_summary.json`

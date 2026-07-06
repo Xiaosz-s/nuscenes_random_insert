@@ -1,0 +1,1 @@
+还是有问题，你要基于00_dataset/vehicle_asset_replay/nuscenes_f050,这里的数据集，根据道路上车的位置，以及每个车的bbox，以及将要放置车的位置和bbox，来选择放置位置以及贴图的位置和大小，和是否可见
