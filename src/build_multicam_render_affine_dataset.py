@@ -93,6 +93,8 @@ def default_image_description(image_subdir: str) -> str:
         return "GS 渲染并经过 affine 颜色校正后的图，不使用原视 RGB 拼接图"
     if leaf == "original_with_inserted_asset":
         return "原始 RGB 背景上 alpha 贴入渲染车辆资产的 composite 图"
+    if leaf == "original_with_inserted_asset_sam_occluded":
+        return "原始 RGB 背景上贴入车辆资产，并用关联到 instance_token 的原车 SAM mask 按深度遮挡插入车辆"
     if leaf == "original_with_inserted_asset_vehicle_affine":
         return "原始 RGB 背景上贴入车辆层；仅车辆层做 affine，背景不做 affine；永久资产缩放已生效"
     return f"`{image_subdir}` 中的渲染输出"
@@ -106,6 +108,8 @@ def default_preview_label(image_subdir: str) -> str:
         return "gs_render_affine"
     if leaf == "original_with_inserted_asset":
         return "rgb_composite"
+    if leaf == "original_with_inserted_asset_sam_occluded":
+        return "rgb_composite_sam_occluded"
     if leaf == "original_with_inserted_asset_vehicle_affine":
         return "rgb_composite_vehicle_affine"
     return leaf.replace(" ", "_").replace("/", "_")
@@ -119,6 +123,8 @@ def default_annotation_source(image_subdir: str) -> str:
         return "multi_camera_insert_gs_render_affine"
     if leaf == "original_with_inserted_asset_vehicle_affine":
         return "multi_camera_insert_rgb_composite_vehicle_affine_scaled"
+    if leaf == "original_with_inserted_asset_sam_occluded":
+        return "multi_camera_insert_rgb_composite_sam_original_vehicle_occluded"
     return f"multi_camera_insert_{default_preview_label(image_subdir)}"
 
 
@@ -638,6 +644,11 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         "annotation_source": annotation_source,
         "seed": reference_render_summary.get("seed"),
         "insert_render_mode": reference_render_summary.get("insert_render_mode"),
+        "original_vehicle_occlusion_mode": reference_render_summary.get("render", {}).get(
+            "original_vehicle_occlusion_mode",
+            reference_render_summary.get("constraints", {}).get("original_vehicle_occlusion_mode"),
+        ),
+        "original_vehicle_mask_index": reference_render_summary.get("render", {}).get("original_vehicle_mask_index"),
         "render_summary_seeds_by_camera": {
             camera: summaries[camera].get("seed") for camera in args.cameras
         },

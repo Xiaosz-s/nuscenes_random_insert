@@ -104,6 +104,9 @@ nuScenes / gs_para / affine 相关数据副本放在：
 - `src/render_gs_para_insert_multi_vehicle_sequence.py`
   负责多车插入的候选点生成、约束筛选、6 相机渲染摘要输出。
 
+- `src/build_sam_vehicle_mask_tracks.py`
+  使用 `/home/yifan/0_test/SAM2` 的 Grounding DINO + SAM2，对原始 RGB 中车辆生成 instance mask，并用 3D box 投影匹配回 nuScenes/gs_para 的 `instance_token`，输出可跨帧、跨相机复用的原车 mask 轨迹缓存。
+
 - `src/apply_vehicle_layer_affine_to_multicam_outputs.py`
   可选脚本，只在仍需导出 RGB composite 变体时对车辆层做 affine 风格对齐。
 
@@ -112,6 +115,9 @@ nuScenes / gs_para / affine 相关数据副本放在：
 
 - `scripts/run_random_insert_v004_all_assets_random_grounded.sh`
   负责把上面几个步骤串起来，作为当前主入口。
+
+- `scripts/run_random_insert_v005_rgb_sam_occlusion.sh`
+  新的原图背景路线：先构建/复用 SAM 原车 mask 轨迹，再只渲染插入车辆层，最终输出 `frames/original_with_inserted_asset_sam_occluded`，用已关联到 `instance_token` 的原车 mask 和深度关系遮挡新资产，不使用 3DGS scene 背景。
 
 ## 主要输入
 
@@ -199,6 +205,23 @@ scripts/run_random_insert_v004_all_assets_random_grounded.sh
   默认值。把插入车的 Gaussian 和 scene Gaussian 放到同一个 render 输入里，直接输出统一渲染的 `frames/insert_render`。
 - `layer_composite`
   旧行为。先单独渲场景，再把插入车层按 alpha 合成到场景图上。
+
+## v005：原始 RGB 背景 + SAM 原车遮挡
+
+入口：
+
+```bash
+scripts/run_random_insert_v005_rgb_sam_occlusion.sh
+```
+
+默认行为：
+
+- SAM 项目：`/home/yifan/0_test/SAM2`
+- SAM mask 轨迹缓存：`output/sam_vehicle_mask_tracks_f050`
+- 中间 composite：`output/random_insert_dataset_v005_rgb_sam_occlusion/CAM_*/frames/original_with_inserted_asset_sam_occluded`
+- 最终数据集：`output/random_insert_v005_rgb_sam_occlusion_multicam`
+
+这条路线保留 nuScenes 原始多相机 RGB 作为背景；`build_sam_vehicle_mask_tracks.py` 会把 SAM 分出的车辆 mask 通过 3D box 投影匹配回 `instance_token`，渲染插入资产时只在更近的原车 mask 区域抹掉插入车 alpha。不同 seed 的随机插车可以复用同一份 `SAM_MASK_ROOT`。
 
 ## 批量生成 10 个 sample
 

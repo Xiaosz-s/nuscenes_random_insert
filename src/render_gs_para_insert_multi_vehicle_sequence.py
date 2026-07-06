@@ -134,6 +134,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-front-occlusion-ratio", type=float, default=0.55)
     parser.add_argument("--min-visible-bbox-ratio", type=float, default=0.30)
     parser.add_argument("--front-occluder-padding-px", type=int, default=4)
+    parser.add_argument(
+        "--original-vehicle-occlusion-mode",
+        choices=("none", "sam_mask"),
+        default="none",
+        help="Use associated original-vehicle SAM masks to hide inserted asset pixels in RGB composite outputs.",
+    )
+    parser.add_argument(
+        "--original-vehicle-mask-root",
+        type=Path,
+        default=None,
+        help="Root containing CAM_*/index.json produced by build_sam_vehicle_mask_tracks.py.",
+    )
+    parser.add_argument(
+        "--original-vehicle-mask-index",
+        type=Path,
+        default=None,
+        help="Camera-specific index.json produced by build_sam_vehicle_mask_tracks.py.",
+    )
+    parser.add_argument("--original-vehicle-mask-alpha-threshold", type=float, default=0.02)
     parser.add_argument("--max-visible-frames", type=int, default=32)
     parser.add_argument(
         "--render-frame-mode",
@@ -1225,6 +1244,139 @@ def mask_alpha_with_occluders(
     return masked
 
 
+def camera_name_from_index(camera_index: int) -> str:
+    return next((name for name, idx in CAMERA_NAME_TO_INDEX.items() if idx == camera_index), str(camera_index))
+
+
+def resolve_original_vehicle_mask_index(args: argparse.Namespace, out_dir: Path, camera_name: str) -> Path | None:
+    if args.original_vehicle_mask_index is not None:
+        return args.original_vehicle_mask_index.expanduser().resolve()
+    candidates: list[Path] = []
+    if args.original_vehicle_mask_root is not None:
+        root = args.original_vehicle_mask_root.expanduser().resolve()
+        candidates.extend(
+            [
+                root / camera_name / "index.json",
+                root / "associated_vehicle_masks" / camera_name / "index.json",
+                root / "index.json",
+            ]
+        )
+    candidates.append(out_dir / "associated_vehicle_masks" / "index.json")
+    for path in candidates:
+        if path.exists():
+            return path.resolve()
+    return None
+
+
+def load_original_vehicle_mask_observations(index_path: Path) -> dict[int, list[dict[str, Any]]]:
+    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    index_dir = index_path.parent
+    frames = index_data.get("frames", {})
+    observations_by_frame: dict[int, list[dict[str, Any]]] = {}
+    for frame_raw, observations in frames.items():
+        frame = int(frame_raw)
+        frame_observations = []
+        for obs in observations:
+            item = dict(obs)
+            mask_path = Path(str(item["mask_path"])).expanduser()
+            if not mask_path.is_absolute():
+                mask_path = index_dir / mask_path
+            item["mask_path"] = str(mask_path.resolve())
+            frame_observations.append(item)
+        observations_by_frame[frame] = frame_observations
+    return observations_by_frame
+
+
+def scaled_bbox(bbox: list[float], scale: float) -> list[float]:
+    return [float(v) * float(scale) for v in bbox]
+
+
+def read_scaled_mask(mask_path: Path, height: int, width: int) -> np.ndarray | None:
+    mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        return None
+    if mask.shape[:2] != (height, width):
+        mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
+    return mask > 0
+
+
+def mask_alpha_with_original_vehicle_masks(
+    alpha: np.ndarray,
+    candidate_bbox_scaled: list[float],
+    candidate_depth_m: float,
+    observations: list[dict[str, Any]],
+    args: argparse.Namespace,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    if not observations:
+        return alpha, {
+            "sam_mask_front_occlusion_ratio": 0.0,
+            "sam_mask_front_occluder_count": 0,
+            "sam_mask_front_occluders": [],
+        }
+
+    height, width = alpha.shape[:2]
+    active_alpha = alpha[..., 0] > float(args.original_vehicle_mask_alpha_threshold)
+    if not np.any(active_alpha):
+        return alpha, {
+            "sam_mask_front_occlusion_ratio": 0.0,
+            "sam_mask_front_occluder_count": 0,
+            "sam_mask_front_occluders": [],
+        }
+
+    padding = max(int(args.front_occluder_padding_px), 0)
+    kernel = None
+    if padding > 0:
+        kernel = np.ones((2 * padding + 1, 2 * padding + 1), dtype=np.uint8)
+
+    front_mask = np.zeros((height, width), dtype=bool)
+    front_occluders = []
+    for obs in observations:
+        obs_depth = float(obs.get("depth_min_m", obs.get("depth_center_m", 1e9)))
+        if obs_depth + float(args.front_depth_margin_m) >= float(candidate_depth_m):
+            continue
+        obs_bbox = obs.get("mask_bbox") or obs.get("projected_bbox")
+        if obs_bbox is not None:
+            obs_bbox_scaled = scaled_bbox([float(v) for v in obs_bbox], args.resolution_scale)
+            if bbox_intersection_area(candidate_bbox_scaled, obs_bbox_scaled) <= 0.0:
+                continue
+        mask = read_scaled_mask(Path(str(obs["mask_path"])), height, width)
+        if mask is None:
+            continue
+        if kernel is not None:
+            mask = cv2.dilate(mask.astype(np.uint8), kernel, iterations=1).astype(bool)
+        overlap = mask & active_alpha
+        if not np.any(overlap):
+            continue
+        front_mask |= mask
+        front_occluders.append(
+            {
+                "instance_token": obs.get("instance_token"),
+                "gs_instance_index": obs.get("gs_instance_index"),
+                "class_name": obs.get("class_name"),
+                "depth_min_m": obs_depth,
+                "mask_area_px": int(obs.get("mask_area_px", int(mask.sum()))),
+                "match_score": float(obs.get("match_score", 0.0)),
+            }
+        )
+
+    if not front_occluders:
+        return alpha, {
+            "sam_mask_front_occlusion_ratio": 0.0,
+            "sam_mask_front_occluder_count": 0,
+            "sam_mask_front_occluders": [],
+        }
+
+    alpha_sum = float(alpha.sum())
+    masked = alpha.copy()
+    masked[front_mask, :] = 0.0
+    visible_ratio = float(masked.sum() / max(alpha_sum, 1e-6))
+    return masked, {
+        "sam_mask_front_occlusion_ratio": float(max(0.0, 1.0 - visible_ratio)),
+        "sam_mask_front_occluder_count": len(front_occluders),
+        "sam_mask_front_occluders": front_occluders,
+    }
+
+
 def compose_layers_on_background(background_rgb: np.ndarray, layers: list[dict[str, Any]]) -> np.ndarray:
     out = background_rgb.astype(np.float32).copy()
     for layer in sorted(layers, key=lambda item: (float(item["depth_min_m"]), int(item["insertion_index"])), reverse=True):
@@ -1249,6 +1401,7 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
     camera_index = CAMERA_NAME_TO_INDEX.get(args.camera, None)
     if camera_index is None:
         camera_index = int(args.camera)
+    camera_name = camera_name_from_index(camera_index)
     profile = args.frame_export_profile
     if args.apply_affine and profile not in {"full", "insert_render_only"}:
         raise ValueError(
@@ -1270,6 +1423,16 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
     need_original_rgb = need_composite or need_composite_bbox or need_comparison
     need_asset_layer_export = need_asset_only or need_asset_alpha
     need_layer_rgba = need_asset_layer_export or need_composite or need_composite_bbox or need_comparison
+    original_vehicle_mask_index = None
+    original_vehicle_masks_by_frame: dict[int, list[dict[str, Any]]] = {}
+    if args.original_vehicle_occlusion_mode == "sam_mask":
+        original_vehicle_mask_index = resolve_original_vehicle_mask_index(args, out_dir, camera_name)
+        if original_vehicle_mask_index is None:
+            raise FileNotFoundError(
+                "SAM original-vehicle occlusion was requested, but no mask index was found. "
+                "Pass --original-vehicle-mask-root or --original-vehicle-mask-index."
+            )
+        original_vehicle_masks_by_frame = load_original_vehicle_mask_observations(original_vehicle_mask_index)
     if need_insert_render and args.skip_scene:
         raise ValueError("insert_render output requires scene rendering; remove --skip-scene or change frame export profile.")
     if need_insert_render and args.insert_render_mode == "joint_scene_render" and args.front_occlusion_mode != "ignore":
@@ -1345,9 +1508,19 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
     if need_asset_alpha:
         frame_dirs["asset_alpha"] = out_dir / "frames/asset_alpha"
     if need_composite:
-        frame_dirs["composite"] = out_dir / "frames/original_with_inserted_asset"
+        composite_dir_name = (
+            "original_with_inserted_asset_sam_occluded"
+            if args.original_vehicle_occlusion_mode == "sam_mask"
+            else "original_with_inserted_asset"
+        )
+        frame_dirs["composite"] = out_dir / "frames" / composite_dir_name
     if need_composite_bbox:
-        frame_dirs["composite_bbox"] = out_dir / "frames/original_with_inserted_asset_bbox"
+        composite_bbox_dir_name = (
+            "original_with_inserted_asset_sam_occluded_bbox"
+            if args.original_vehicle_occlusion_mode == "sam_mask"
+            else "original_with_inserted_asset_bbox"
+        )
+        frame_dirs["composite_bbox"] = out_dir / "frames" / composite_bbox_dir_name
     if need_comparison:
         frame_dirs["comparison"] = out_dir / "frames/comparison"
     if need_scene_only:
@@ -1391,6 +1564,7 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
         layers = []
         bboxes = []
         hidden_insertions = []
+        original_vehicle_mask_observations = original_vehicle_masks_by_frame.get(frame, [])
         for insertion_index, item in enumerate(selected):
             asset_to_world = np.asarray(item["obj_to_world"], dtype=np.float64)
             box_size = np.asarray(item.get("effective_box_size_lwh", item["box_size_lwh"]), dtype=np.float64)
@@ -1436,6 +1610,9 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
                 "visible_ratio_estimate_raw": float(occlusion["visible_ratio_estimate_raw"]),
                 "front_occluder_count": int(occlusion["front_occluder_count"]),
                 "front_occluder_count_raw": int(occlusion["front_occluder_count_raw"]),
+                "sam_mask_front_occlusion_ratio": 0.0,
+                "sam_mask_front_occluder_count": 0,
+                "sam_mask_front_occluders": [],
             }
             if args.front_occlusion_mode in {"filter", "filter_and_mask"} and (
                 occlusion["front_occlusion_ratio"] > float(args.max_front_occlusion_ratio)
@@ -1463,13 +1640,35 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
                         args.resolution_scale,
                         args.front_occluder_padding_px,
                     )
+                if args.original_vehicle_occlusion_mode == "sam_mask":
+                    masked_alpha, sam_mask_occlusion = mask_alpha_with_original_vehicle_masks(
+                        masked_alpha,
+                        bbox_scaled,
+                        float(geometry["depth_min_m"]),
+                        original_vehicle_mask_observations,
+                        args,
+                    )
+                    bbox_record.update(sam_mask_occlusion)
                 alpha_visible_ratio = float(masked_alpha.sum() / max(alpha.sum(), 1e-6))
-                if args.front_occlusion_mode == "filter_and_mask" and alpha_visible_ratio <= 1e-4:
-                    bbox_record["hidden_reason"] = "masked_out_by_front_occluder"
+                if (
+                    args.front_occlusion_mode == "filter_and_mask"
+                    or args.original_vehicle_occlusion_mode == "sam_mask"
+                ) and alpha_visible_ratio <= 1e-4:
+                    bbox_record["hidden_reason"] = (
+                        "masked_out_by_front_original_vehicle"
+                        if int(bbox_record.get("sam_mask_front_occluder_count", 0)) > 0
+                        else "masked_out_by_front_occluder"
+                    )
                     bbox_record["alpha_visible_ratio_estimate"] = alpha_visible_ratio
                     hidden_insertions.append(bbox_record)
                     continue
                 bbox_record["alpha_visible_ratio_estimate"] = alpha_visible_ratio
+                bbox_record["visible_ratio_estimate"] = float(
+                    min(float(bbox_record["visible_ratio_estimate"]), alpha_visible_ratio)
+                )
+                bbox_record["bbox_visible_area_estimate"] = float(
+                    float(bbox_record["bbox_area"]) * float(bbox_record["visible_ratio_estimate"])
+                )
                 layers.append(
                     {
                         "insertion_index": insertion_index,
@@ -1599,6 +1798,8 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
         "coordinate_assumption": coordinate_assumption,
         "num_insertions": len(selected),
         "insert_render_mode": args.insert_render_mode,
+        "original_vehicle_occlusion_mode": args.original_vehicle_occlusion_mode,
+        "original_vehicle_mask_index": None if original_vehicle_mask_index is None else str(original_vehicle_mask_index),
     }
 
 
@@ -1665,6 +1866,14 @@ def main() -> None:
             "max_front_occlusion_ratio": args.max_front_occlusion_ratio,
             "min_visible_bbox_ratio": args.min_visible_bbox_ratio,
             "front_occluder_padding_px": args.front_occluder_padding_px,
+            "original_vehicle_occlusion_mode": args.original_vehicle_occlusion_mode,
+            "original_vehicle_mask_root": None
+            if args.original_vehicle_mask_root is None
+            else str(args.original_vehicle_mask_root.expanduser().resolve()),
+            "original_vehicle_mask_index": None
+            if args.original_vehicle_mask_index is None
+            else str(args.original_vehicle_mask_index.expanduser().resolve()),
+            "original_vehicle_mask_alpha_threshold": args.original_vehicle_mask_alpha_threshold,
             "object_size_lwh": list(args.object_size),
         },
         "manifest_num_assets": len(manifest.get("assets", [])),
