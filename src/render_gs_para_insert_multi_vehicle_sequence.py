@@ -120,6 +120,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--road-boundary-width-factor", type=float, default=0.2)
     parser.add_argument("--min-bbox-area", type=float, default=3000.0)
     parser.add_argument("--max-bbox-area", type=float, default=250000.0)
+    parser.add_argument(
+        "--front-occlusion-mode",
+        choices=("ignore", "filter", "filter_and_mask"),
+        default="ignore",
+        help=(
+            "ignore: do not use existing-vehicle front occlusion for filtering or alpha masking; "
+            "filter: use front occlusion only as a visibility filter; "
+            "filter_and_mask: legacy behavior, also erase alpha inside front-vehicle bbox regions."
+        ),
+    )
     parser.add_argument("--front-depth-margin-m", type=float, default=0.75)
     parser.add_argument("--max-front-occlusion-ratio", type=float, default=0.55)
     parser.add_argument("--min-visible-bbox-ratio", type=float, default=0.30)
@@ -139,10 +149,32 @@ def parse_args() -> argparse.Namespace:
         choices=("lidar0_local", "camera0_local", "global", "translation0_local"),
         default="camera0_local",
     )
+    parser.add_argument(
+        "--frame-export-profile",
+        choices=("full", "insert_render_only", "composite_only", "vehicle_layer_affine_prep"),
+        default="full",
+        help=(
+            "full writes debug/comparison frames and auxiliary outputs; "
+            "insert_render_only keeps only full-scene insert renders; "
+            "composite_only keeps only RGB composite frames; "
+            "vehicle_layer_affine_prep keeps only asset_only + asset_alpha for later vehicle-layer affine."
+        ),
+    )
+    parser.add_argument(
+        "--insert-render-mode",
+        choices=("joint_scene_render", "layer_composite"),
+        default="joint_scene_render",
+        help=(
+            "joint_scene_render merges inserted asset Gaussians into the scene Gaussian render for insert_render outputs; "
+            "layer_composite keeps the legacy scene-render-plus-alpha-composite behavior."
+        ),
+    )
     parser.add_argument("--skip-scene", action="store_true")
     parser.add_argument("--scale-modifier", type=float, default=1.0)
     parser.add_argument("--white-background", action="store_true")
     parser.add_argument("--antialiasing", action="store_true")
+    parser.add_argument("--write-videos", action="store_true", default=True)
+    parser.add_argument("--no-write-videos", dest="write_videos", action="store_false")
     parser.add_argument("--apply-affine", action="store_true", default=True)
     parser.add_argument("--no-apply-affine", dest="apply_affine", action="store_false")
     return parser.parse_args()
@@ -553,6 +585,19 @@ def analyze_existing_vehicle_occlusion(
     }
 
 
+def adapt_occlusion_for_mode(occlusion: dict[str, Any], mode: str) -> dict[str, Any]:
+    adapted = dict(occlusion)
+    adapted["front_occlusion_ratio_raw"] = float(occlusion["front_occlusion_ratio"])
+    adapted["visible_ratio_estimate_raw"] = float(occlusion["visible_ratio_estimate"])
+    adapted["front_occluder_count_raw"] = int(occlusion["front_occluder_count"])
+    if mode == "ignore":
+        adapted["front_occlusion_ratio"] = 0.0
+        adapted["visible_ratio_estimate"] = 1.0
+        adapted["front_occluder_count"] = 0
+        adapted["front_occluder_bboxes"] = []
+    return adapted
+
+
 def evaluate_candidate_visibility(
     candidate: dict[str, Any],
     context: dict[str, Any],
@@ -587,10 +632,12 @@ def evaluate_candidate_visibility(
             context["existing_vehicle_projections"].get(frame, []),
             args,
         )
-        if occlusion["front_occlusion_ratio"] > float(args.max_front_occlusion_ratio):
-            continue
-        if occlusion["visible_ratio_estimate"] < float(args.min_visible_bbox_ratio):
-            continue
+        occlusion = adapt_occlusion_for_mode(occlusion, args.front_occlusion_mode)
+        if args.front_occlusion_mode in {"filter", "filter_and_mask"}:
+            if occlusion["front_occlusion_ratio"] > float(args.max_front_occlusion_ratio):
+                continue
+            if occlusion["visible_ratio_estimate"] < float(args.min_visible_bbox_ratio):
+                continue
         visible.append(
             {
                 "frame": int(frame),
@@ -603,8 +650,11 @@ def evaluate_candidate_visibility(
                 "existing_bbox_iou_max": float(occlusion["existing_bbox_iou_max"]),
                 "existing_bbox_coverage_ratio": float(occlusion["existing_bbox_coverage_ratio"]),
                 "front_occlusion_ratio": float(occlusion["front_occlusion_ratio"]),
+                "front_occlusion_ratio_raw": float(occlusion["front_occlusion_ratio_raw"]),
                 "visible_ratio_estimate": float(occlusion["visible_ratio_estimate"]),
+                "visible_ratio_estimate_raw": float(occlusion["visible_ratio_estimate_raw"]),
                 "front_occluder_count": int(occlusion["front_occluder_count"]),
+                "front_occluder_count_raw": int(occlusion["front_occluder_count_raw"]),
                 "front_occluder_bboxes": occlusion["front_occluder_bboxes"],
             }
         )
@@ -1199,6 +1249,34 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
     camera_index = CAMERA_NAME_TO_INDEX.get(args.camera, None)
     if camera_index is None:
         camera_index = int(args.camera)
+    profile = args.frame_export_profile
+    if args.apply_affine and profile not in {"full", "insert_render_only"}:
+        raise ValueError(
+            "Scene affine outputs currently require --frame-export-profile full or insert_render_only."
+        )
+
+    need_insert_render = profile in {"full", "insert_render_only"}
+    need_scene_only = profile == "full"
+    need_composite = profile in {"full", "composite_only"}
+    need_asset_only = profile in {"full", "vehicle_layer_affine_prep"}
+    need_asset_alpha = profile in {"full", "vehicle_layer_affine_prep"}
+    need_original_bbox = profile == "full"
+    need_composite_bbox = profile == "full"
+    need_comparison = profile == "full"
+    need_scene_model = need_insert_render or need_scene_only or need_comparison
+    need_separate_scene_render = need_scene_only or need_comparison or (
+        need_insert_render and args.insert_render_mode == "layer_composite"
+    )
+    need_original_rgb = need_composite or need_composite_bbox or need_comparison
+    need_asset_layer_export = need_asset_only or need_asset_alpha
+    need_layer_rgba = need_asset_layer_export or need_composite or need_composite_bbox or need_comparison
+    if need_insert_render and args.skip_scene:
+        raise ValueError("insert_render output requires scene rendering; remove --skip-scene or change frame export profile.")
+    if need_insert_render and args.insert_render_mode == "joint_scene_render" and args.front_occlusion_mode != "ignore":
+        raise ValueError(
+            "joint_scene_render currently requires --front-occlusion-mode ignore so rendered images stay aligned "
+            "with exported bbox annotations."
+        )
 
     local_from_world, coordinate_assumption = coordinate_transform(gs_para_dir, args.scene_coordinate)
     intrinsic_full = load_intrinsic(gs_para_dir, camera_index)
@@ -1236,17 +1314,45 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
             raise ValueError(f"SH degree mismatch: scene={scene_sh_degree}, asset={asset_sh_degree}")
         scene_model = GaussianModel(scene_sh_degree)
         scene_model.load_ply(str(scene_ply))
+    if need_scene_model and scene_model is None:
+        raise RuntimeError("Selected frame export profile requires scene rendering, but scene_model is disabled.")
 
-    frame_dirs = {
-        "original_bbox": out_dir / "frames/original_bbox",
-        "asset_only": out_dir / "frames/asset_only",
-        "asset_alpha": out_dir / "frames/asset_alpha",
-        "composite": out_dir / "frames/original_with_inserted_asset",
-        "composite_bbox": out_dir / "frames/original_with_inserted_asset_bbox",
-        "comparison": out_dir / "frames/comparison",
-    }
-    if scene_model is not None:
+    asset_specs_by_insertion_index: dict[int, dict[str, Any]] = {}
+    for insertion_index, item in enumerate(selected):
+        asset_to_world = np.asarray(item["obj_to_world"], dtype=np.float64)
+        asset_to_local = local_from_world @ asset_to_world
+        asset_rotation = asset_to_local[:3, :3] @ asset_offset_rotation
+        asset_translation = asset_to_local[:3, 3]
+        asset_id = item["asset"]["asset_id"]
+        asset_specs_by_insertion_index[insertion_index] = {
+            "asset_model": loaded_assets[asset_id]["model"],
+            "asset_rotation": asset_rotation,
+            "asset_translation": asset_translation,
+            "asset_scale": item["asset_scale"],
+            "asset_gaussian_scale": item["asset_gaussian_scale"],
+        }
+
+    joint_scene_model = None
+    if need_insert_render and args.insert_render_mode == "joint_scene_render":
+        ordered_specs = [asset_specs_by_insertion_index[index] for index in range(len(selected))]
+        joint_scene_model = MultiGaussianModel(scene_model, ordered_specs)
+
+    frame_dirs: dict[str, Path] = {}
+    if need_original_bbox:
+        frame_dirs["original_bbox"] = out_dir / "frames/original_bbox"
+    if need_asset_only:
+        frame_dirs["asset_only"] = out_dir / "frames/asset_only"
+    if need_asset_alpha:
+        frame_dirs["asset_alpha"] = out_dir / "frames/asset_alpha"
+    if need_composite:
+        frame_dirs["composite"] = out_dir / "frames/original_with_inserted_asset"
+    if need_composite_bbox:
+        frame_dirs["composite_bbox"] = out_dir / "frames/original_with_inserted_asset_bbox"
+    if need_comparison:
+        frame_dirs["comparison"] = out_dir / "frames/comparison"
+    if need_scene_only:
         frame_dirs["scene_only"] = out_dir / "frames/scene_only"
+    if need_insert_render:
         frame_dirs["insert_render"] = out_dir / "frames/insert_render"
     for path in frame_dirs.values():
         path.mkdir(parents=True, exist_ok=True)
@@ -1311,6 +1417,7 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
                 existing_vehicle_projections.get(frame, []),
                 args,
             )
+            occlusion = adapt_occlusion_for_mode(occlusion, args.front_occlusion_mode)
             bbox_scaled = [float(v) * args.resolution_scale for v in geometry["bbox"]]
             bbox_record = {
                 "insertion_index": insertion_index,
@@ -1324,94 +1431,140 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
                 "existing_bbox_iou_max": float(occlusion["existing_bbox_iou_max"]),
                 "existing_bbox_coverage_ratio": float(occlusion["existing_bbox_coverage_ratio"]),
                 "front_occlusion_ratio": float(occlusion["front_occlusion_ratio"]),
+                "front_occlusion_ratio_raw": float(occlusion["front_occlusion_ratio_raw"]),
                 "visible_ratio_estimate": float(occlusion["visible_ratio_estimate"]),
+                "visible_ratio_estimate_raw": float(occlusion["visible_ratio_estimate_raw"]),
                 "front_occluder_count": int(occlusion["front_occluder_count"]),
+                "front_occluder_count_raw": int(occlusion["front_occluder_count_raw"]),
             }
-            if occlusion["front_occlusion_ratio"] > float(args.max_front_occlusion_ratio) or occlusion["visible_ratio_estimate"] < float(args.min_visible_bbox_ratio):
+            if args.front_occlusion_mode in {"filter", "filter_and_mask"} and (
+                occlusion["front_occlusion_ratio"] > float(args.max_front_occlusion_ratio)
+                or occlusion["visible_ratio_estimate"] < float(args.min_visible_bbox_ratio)
+            ):
                 bbox_record["hidden_reason"] = "occluded_by_existing_vehicle"
                 hidden_insertions.append(bbox_record)
                 continue
-            asset_to_local = local_from_world @ asset_to_world
-            asset_rotation = asset_to_local[:3, :3] @ asset_offset_rotation
-            asset_translation = asset_to_local[:3, 3]
-            asset_id = item["asset"]["asset_id"]
-            asset_spec = {
-                "asset_model": loaded_assets[asset_id]["model"],
-                "asset_rotation": asset_rotation,
-                "asset_translation": asset_translation,
-                "asset_scale": item["asset_scale"],
-                "asset_gaussian_scale": item["asset_gaussian_scale"],
-            }
-            asset_rgb, alpha = render_asset_rgba(
-                render,
-                camera,
-                pipe,
-                bg_black,
-                bg_white,
-                asset_spec,
-                args.scale_modifier,
-            )
-            masked_alpha = mask_alpha_with_occluders(
-                alpha,
-                occlusion["front_occluder_bboxes"],
-                args.resolution_scale,
-                args.front_occluder_padding_px,
-            )
-            alpha_visible_ratio = float(masked_alpha.sum() / max(alpha.sum(), 1e-6))
-            if alpha_visible_ratio <= 1e-4:
-                bbox_record["hidden_reason"] = "masked_out_by_front_occluder"
+            if need_layer_rgba:
+                asset_spec = asset_specs_by_insertion_index[insertion_index]
+                asset_rgb, alpha = render_asset_rgba(
+                    render,
+                    camera,
+                    pipe,
+                    bg_black,
+                    bg_white,
+                    asset_spec,
+                    args.scale_modifier,
+                )
+                masked_alpha = alpha
+                if args.front_occlusion_mode == "filter_and_mask":
+                    masked_alpha = mask_alpha_with_occluders(
+                        alpha,
+                        occlusion["front_occluder_bboxes"],
+                        args.resolution_scale,
+                        args.front_occluder_padding_px,
+                    )
+                alpha_visible_ratio = float(masked_alpha.sum() / max(alpha.sum(), 1e-6))
+                if args.front_occlusion_mode == "filter_and_mask" and alpha_visible_ratio <= 1e-4:
+                    bbox_record["hidden_reason"] = "masked_out_by_front_occluder"
+                    bbox_record["alpha_visible_ratio_estimate"] = alpha_visible_ratio
+                    hidden_insertions.append(bbox_record)
+                    continue
                 bbox_record["alpha_visible_ratio_estimate"] = alpha_visible_ratio
-                hidden_insertions.append(bbox_record)
-                continue
-            bbox_record["alpha_visible_ratio_estimate"] = alpha_visible_ratio
+                layers.append(
+                    {
+                        "insertion_index": insertion_index,
+                        "asset_id": item["asset"]["asset_id"],
+                        "asset_rgb": asset_rgb,
+                        "alpha": masked_alpha,
+                        "depth_center_m": float(geometry["depth_center_m"]),
+                        "depth_min_m": float(geometry["depth_min_m"]),
+                    }
+                )
+            else:
+                bbox_record["alpha_visible_ratio_estimate"] = 1.0
             bboxes.append(bbox_record)
-            layers.append(
-                {
-                    "insertion_index": insertion_index,
-                    "asset_id": asset_id,
-                    "asset_rgb": asset_rgb,
-                    "alpha": masked_alpha,
-                    "depth_center_m": float(geometry["depth_center_m"]),
-                    "depth_min_m": float(geometry["depth_min_m"]),
-                }
-            )
 
-        original_rgb = cv2.cvtColor(original, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        asset_rgb_combined, alpha_combined = compose_layers_on_black(original_rgb.shape, layers)
-        composite_rgb = compose_layers_on_background(original_rgb, layers)
-        composite_bgr = cv2.cvtColor((np.clip(composite_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-        asset_only_bgr = cv2.cvtColor((np.clip(asset_rgb_combined, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-        alpha_u8 = (np.clip(alpha_combined[..., 0], 0.0, 1.0) * 255.0).astype(np.uint8)
+        original_rgb = None
+        if need_original_rgb:
+            original_rgb = cv2.cvtColor(original, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
 
-        original_bbox = original.copy()
-        composite_bbox = composite_bgr.copy()
-        for bbox_item in bboxes:
-            color = COLORS[bbox_item["insertion_index"] % len(COLORS)]
-            label = f"{bbox_item['insertion_index']}:{bbox_item['asset_id']}"
-            original_bbox = draw_bbox(original_bbox, bbox_item["bbox_2d_scaled"], label, color=color)
-            composite_bbox = draw_bbox(composite_bbox, bbox_item["bbox_2d_scaled"], label, color=color)
+        asset_only_bgr = None
+        alpha_u8 = None
+        if need_asset_layer_export:
+            asset_rgb_combined, alpha_combined = compose_layers_on_black((height, width, 3), layers)
+            if need_asset_only:
+                asset_only_bgr = cv2.cvtColor((np.clip(asset_rgb_combined, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            if need_asset_alpha:
+                alpha_u8 = (np.clip(alpha_combined[..., 0], 0.0, 1.0) * 255.0).astype(np.uint8)
+
+        composite_bgr = None
+        if need_composite:
+            if original_rgb is None:
+                raise RuntimeError("Composite export requested without original RGB loaded.")
+            composite_rgb = compose_layers_on_background(original_rgb, layers)
+            composite_bgr = cv2.cvtColor((np.clip(composite_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+        original_bbox = original.copy() if (need_original_bbox or need_comparison) else None
+        composite_bbox = composite_bgr.copy() if composite_bgr is not None and (need_composite_bbox or need_comparison) else None
+        if original_bbox is not None or composite_bbox is not None:
+            for bbox_item in bboxes:
+                color = COLORS[bbox_item["insertion_index"] % len(COLORS)]
+                label = f"{bbox_item['insertion_index']}:{bbox_item['asset_id']}"
+                if original_bbox is not None:
+                    original_bbox = draw_bbox(original_bbox, bbox_item["bbox_2d_scaled"], label, color=color)
+                if composite_bbox is not None:
+                    composite_bbox = draw_bbox(composite_bbox, bbox_item["bbox_2d_scaled"], label, color=color)
 
         name = f"{out_index:06d}.png"
-        cv2.imwrite(str(frame_dirs["original_bbox"] / name), original_bbox)
-        cv2.imwrite(str(frame_dirs["asset_only"] / name), asset_only_bgr)
-        cv2.imwrite(str(frame_dirs["asset_alpha"] / name), alpha_u8)
-        cv2.imwrite(str(frame_dirs["composite"] / name), composite_bgr)
-        cv2.imwrite(str(frame_dirs["composite_bbox"] / name), composite_bbox)
+        if need_original_bbox and original_bbox is not None:
+            cv2.imwrite(str(frame_dirs["original_bbox"] / name), original_bbox)
+        if need_asset_only and asset_only_bgr is not None:
+            cv2.imwrite(str(frame_dirs["asset_only"] / name), asset_only_bgr)
+        if need_asset_alpha and alpha_u8 is not None:
+            cv2.imwrite(str(frame_dirs["asset_alpha"] / name), alpha_u8)
+        if need_composite and composite_bgr is not None:
+            cv2.imwrite(str(frame_dirs["composite"] / name), composite_bgr)
+        if need_composite_bbox and composite_bbox is not None:
+            cv2.imwrite(str(frame_dirs["composite_bbox"] / name), composite_bbox)
 
-        panels = [make_panel("original", original_bbox)]
-        if scene_model is not None:
-            scene_render = render(camera, scene_model, pipe, bg_scene, scaling_modifier=args.scale_modifier)["render"]
-            torch.cuda.synchronize()
-            scene_bgr = tensor_to_bgr(scene_render)
-            scene_rgb = cv2.cvtColor(scene_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            insert_rgb = compose_layers_on_background(scene_rgb, layers)
-            insert_bgr = cv2.cvtColor((np.clip(insert_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-            cv2.imwrite(str(frame_dirs["scene_only"] / name), scene_bgr)
-            cv2.imwrite(str(frame_dirs["insert_render"] / name), insert_bgr)
-            panels.extend([make_panel("scene render", scene_bgr), make_panel("insert render", insert_bgr)])
-            del scene_render
-        panels.append(make_panel("asset composite", composite_bbox))
-        cv2.imwrite(str(frame_dirs["comparison"] / name), np.concatenate(panels, axis=1))
+        panels = [make_panel("original", original_bbox if original_bbox is not None else original)] if need_comparison else []
+        insert_bgr = None
+        if need_scene_model:
+            scene_bgr = None
+            if need_separate_scene_render:
+                scene_render = render(camera, scene_model, pipe, bg_scene, scaling_modifier=args.scale_modifier)["render"]
+                torch.cuda.synchronize()
+                scene_bgr = tensor_to_bgr(scene_render)
+            if need_scene_only:
+                if scene_bgr is None:
+                    raise RuntimeError("scene_only export requested without separate scene render.")
+                cv2.imwrite(str(frame_dirs["scene_only"] / name), scene_bgr)
+            if need_insert_render:
+                if args.insert_render_mode == "joint_scene_render":
+                    if joint_scene_model is None:
+                        raise RuntimeError("joint_scene_render requested but joint_scene_model is unavailable.")
+                    insert_render = render(camera, joint_scene_model, pipe, bg_scene, scaling_modifier=args.scale_modifier)["render"]
+                    torch.cuda.synchronize()
+                    insert_bgr = tensor_to_bgr(insert_render)
+                    del insert_render
+                else:
+                    if scene_bgr is None:
+                        raise RuntimeError("layer_composite insert_render requested without separate scene render.")
+                    scene_rgb = cv2.cvtColor(scene_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                    insert_rgb = compose_layers_on_background(scene_rgb, layers)
+                    insert_bgr = cv2.cvtColor((np.clip(insert_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+                cv2.imwrite(str(frame_dirs["insert_render"] / name), insert_bgr)
+            if need_comparison:
+                if scene_bgr is None:
+                    raise RuntimeError("comparison export requested without separate scene render.")
+                panels.append(make_panel("scene render", scene_bgr))
+                if insert_bgr is not None:
+                    panels.append(make_panel("insert render", insert_bgr))
+            if need_separate_scene_render:
+                del scene_render
+        if need_comparison and composite_bbox is not None:
+            panels.append(make_panel("asset composite", composite_bbox))
+            cv2.imwrite(str(frame_dirs["comparison"] / name), np.concatenate(panels, axis=1))
 
         records.append(
             {
@@ -1428,15 +1581,16 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
 
         torch.cuda.empty_cache()
 
-    videos_dir = out_dir / "videos"
-    videos_dir.mkdir(parents=True, exist_ok=True)
     video_outputs = {}
-    for key in ["composite_bbox", "comparison", "insert_render", "scene_only"]:
-        if key not in frame_dirs:
-            continue
-        video_path = videos_dir / f"{key}.mp4"
-        write_video(frame_dirs[key], video_path, args.fps)
-        video_outputs[key] = str(video_path)
+    if args.write_videos:
+        videos_dir = out_dir / "videos"
+        videos_dir.mkdir(parents=True, exist_ok=True)
+        for key in ["composite_bbox", "comparison", "insert_render", "scene_only"]:
+            if key not in frame_dirs:
+                continue
+            video_path = videos_dir / f"{key}.mp4"
+            write_video(frame_dirs[key], video_path, args.fps)
+            video_outputs[key] = str(video_path)
 
     return {
         "frame_dirs": {key: str(path) for key, path in frame_dirs.items()},
@@ -1444,6 +1598,7 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
         "per_frame": records,
         "coordinate_assumption": coordinate_assumption,
         "num_insertions": len(selected),
+        "insert_render_mode": args.insert_render_mode,
     }
 
 
@@ -1505,6 +1660,7 @@ def main() -> None:
             "road_boundary_min_neighbors": args.road_boundary_min_neighbors,
             "road_boundary_tolerance_m": args.road_boundary_tolerance,
             "road_boundary_width_factor": args.road_boundary_width_factor,
+            "front_occlusion_mode": args.front_occlusion_mode,
             "front_depth_margin_m": args.front_depth_margin_m,
             "max_front_occlusion_ratio": args.max_front_occlusion_ratio,
             "min_visible_bbox_ratio": args.min_visible_bbox_ratio,
@@ -1517,6 +1673,7 @@ def main() -> None:
         "top_candidates_count": len(selection["top_candidates"]),
         "render": render_summary,
         "render_frame_mode": args.render_frame_mode,
+        "insert_render_mode": args.insert_render_mode,
     }
     if args.apply_affine:
         summary["affine_videos"] = apply_affine_outputs(args, summary)

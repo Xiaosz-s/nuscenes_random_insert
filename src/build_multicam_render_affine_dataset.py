@@ -26,8 +26,8 @@ DATA_ROOT = (
 OUTPUT_ROOT = PROJECT_ROOT / "output"
 DEFAULT_SOURCE_ROOT = DATA_ROOT
 DEFAULT_RENDER_ROOT = OUTPUT_ROOT / "random_insert_dataset_v003_rgb_composite_scaled_allcams"
-DEFAULT_OUT_DIR = OUTPUT_ROOT / "random_insert_v003_rgb_composite_multicam"
-DEFAULT_IMAGE_SUBDIR = "frames/original_with_inserted_asset_vehicle_affine"
+DEFAULT_OUT_DIR = OUTPUT_ROOT / "random_insert_v003_gs_render_multicam"
+DEFAULT_IMAGE_SUBDIR = "frames/insert_render"
 DEFAULT_CAMERAS = [
     "CAM_FRONT",
     "CAM_FRONT_LEFT",
@@ -87,6 +87,8 @@ def make_token(prefix: str, *parts: object) -> str:
 
 def default_image_description(image_subdir: str) -> str:
     leaf = Path(image_subdir).name
+    if leaf == "insert_render":
+        return "3DGS 场景与插入资产一起渲染出的整场景图，不使用原始 RGB 背景拼接"
     if leaf == "insert_render_affine":
         return "GS 渲染并经过 affine 颜色校正后的图，不使用原视 RGB 拼接图"
     if leaf == "original_with_inserted_asset":
@@ -98,8 +100,10 @@ def default_image_description(image_subdir: str) -> str:
 
 def default_preview_label(image_subdir: str) -> str:
     leaf = Path(image_subdir).name
+    if leaf == "insert_render":
+        return "gs_render"
     if leaf == "insert_render_affine":
-        return "render_affine"
+        return "gs_render_affine"
     if leaf == "original_with_inserted_asset":
         return "rgb_composite"
     if leaf == "original_with_inserted_asset_vehicle_affine":
@@ -109,6 +113,10 @@ def default_preview_label(image_subdir: str) -> str:
 
 def default_annotation_source(image_subdir: str) -> str:
     leaf = Path(image_subdir).name
+    if leaf == "insert_render":
+        return "multi_camera_insert_gs_render"
+    if leaf == "insert_render_affine":
+        return "multi_camera_insert_gs_render_affine"
     if leaf == "original_with_inserted_asset_vehicle_affine":
         return "multi_camera_insert_rgb_composite_vehicle_affine_scaled"
     return f"multi_camera_insert_{default_preview_label(image_subdir)}"
@@ -629,6 +637,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         "image_description": image_description,
         "annotation_source": annotation_source,
         "seed": reference_render_summary.get("seed"),
+        "insert_render_mode": reference_render_summary.get("insert_render_mode"),
         "render_summary_seeds_by_camera": {
             camera: summaries[camera].get("seed") for camera in args.cameras
         },

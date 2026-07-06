@@ -56,7 +56,7 @@ nuScenes / gs_para / affine 相关数据副本放在：
 
 1. 基于 `gs_para` 场景相机、位姿和动态掩码，在道路可用区域里自动挑选若干插入位置。
 2. 使用 Gaussian Splatting 车辆资产，把车辆渲染到 6 路相机图像中。
-3. 对车辆层做 affine 风格适配，让插入结果和原始图像更一致。
+3. 将资产与 3DGS 场景一起渲染，输出整场景插入结果。
 4. 把渲染结果整理成 nuScenes 风格的数据目录、`sample_data.json`、`sample_annotation.json` 和预览视频。
 
 ## 这个项目现在主要在做什么
@@ -65,7 +65,7 @@ nuScenes / gs_para / affine 相关数据副本放在：
 
 - 从资产清单里选一批可用车辆资产。
 - 在场景中自动找位置，尽量避免不合理插入。
-- 生成六相机同步的 RGB 合成图。
+- 生成六相机同步的 3DGS 整场景渲染图。
 - 构建一套新的多相机 synthetic 数据集。
 
 当前的 grounded 版本已经加入了比较实用但不追求特别严格的放置约束：
@@ -85,9 +85,19 @@ nuScenes / gs_para / affine 相关数据副本放在：
 
 1. 在 `CAM_FRONT` 上选插入位置并渲染。
 2. 复用同一份 `placement_selection.json` 到其余 5 个相机。
-3. 对车辆层应用 affine 适配。
-4. 构建最终的 nuScenes 风格多相机数据集。
-5. 输出预览视频、渲染摘要和最终 `v1.0-trainval/*.json`。
+3. 可选地对车辆层单独应用 affine 适配。
+4. 构建最终的 nuScenes 风格多相机数据集，默认保存 3DGS 整场景渲染图。
+5. 输出最终 `v1.0-trainval/*.json`，并可选生成预览视频、渲染摘要等调试产物。
+
+当前默认是“最小结果”模式：
+
+- 最终保留 `dataset/` 结果为主
+- 默认不生成预览视频
+- 默认不保留 render root
+- 默认不导出 comparison / bbox / affine 这类调试视频
+- 默认把插入车的 Gaussian 真正并进 scene Gaussian，一次统一渲染 `frames/insert_render`
+- 默认不再用前景已有车的 2D bbox 去局部抹掉插入车 alpha
+- 这些额外产物都可以用开关重新打开
 
 ## 关键脚本
 
@@ -95,7 +105,7 @@ nuScenes / gs_para / affine 相关数据副本放在：
   负责多车插入的候选点生成、约束筛选、6 相机渲染摘要输出。
 
 - `src/apply_vehicle_layer_affine_to_multicam_outputs.py`
-  负责只对车辆层做 affine 风格对齐。
+  可选脚本，只在仍需导出 RGB composite 变体时对车辆层做 affine 风格对齐。
 
 - `src/build_multicam_render_affine_dataset.py`
   负责把多相机渲染结果整理成最终数据集。
@@ -127,15 +137,19 @@ nuScenes / gs_para / affine 相关数据副本放在：
 
 最终多相机数据集一般在：
 
-- `output/.../random_insert_v004_all_assets_random_grounded_rgb_composite_multicam*/`
+- `output/.../random_insert_v004_all_assets_random_grounded_gs_render_multicam*/`
 
 最终目录里通常会包含：
 
 - `samples/CAM_*/*.jpg`
 - `v1.0-trainval/*.json`
+- `generation_summary.json`
+
+只有在显式打开对应选项时，才会额外包含：
+
 - `preview/*.mp4`
 - `render_summaries/CAM_*.json`
-- `generation_summary.json`
+- 中间 `render/` 目录及其逐帧 PNG / 视频
 
 ## 当前脚本常用参数
 
@@ -152,15 +166,39 @@ nuScenes / gs_para / affine 相关数据副本放在：
 - `TOP_K`
 - `MIN_INSERT_CLEARANCE`
 - `MAX_INSERT_BBOX_IOU`
+- `FRONT_OCCLUSION_MODE`
+- `FINAL_IMAGE_SUBDIR`
+- `APPLY_VEHICLE_LAYER_AFFINE`
+- `APPLY_SCENE_AFFINE`
+- `RENDER_FRAME_EXPORT_PROFILE`
+- `INSERT_RENDER_MODE`
+- `RENDER_WRITE_VIDEOS`
+- `KEEP_RENDER`
 - `PRUNE_DATASET_EXTRAS`
 
 示例：
 
 ```bash
 RENDER=output/20260703/random_insert_dataset_v004_all_assets_random_grounded_fix \
-OUT=output/20260703/random_insert_v004_all_assets_random_grounded_rgb_composite_multicam_fix \
+OUT=output/20260703/random_insert_v004_all_assets_random_grounded_gs_render_multicam_fix \
 scripts/run_random_insert_v004_all_assets_random_grounded.sh
 ```
+
+其中 `FRONT_OCCLUSION_MODE` 目前支持：
+
+- `ignore`
+  默认值。不使用已有车辆前景遮挡来过滤插入车，也不做 bbox-based alpha 抹除。
+- `filter`
+  只把已有车辆前景遮挡当作可见性过滤条件。
+- `filter_and_mask`
+  旧行为。除了过滤，还会用前景车辆 bbox 去局部抹掉插入车 alpha。
+
+其中 `INSERT_RENDER_MODE` 目前支持：
+
+- `joint_scene_render`
+  默认值。把插入车的 Gaussian 和 scene Gaussian 放到同一个 render 输入里，直接输出统一渲染的 `frames/insert_render`。
+- `layer_composite`
+  旧行为。先单独渲场景，再把插入车层按 alpha 合成到场景图上。
 
 ## 批量生成 10 个 sample
 

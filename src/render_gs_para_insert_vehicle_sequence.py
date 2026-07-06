@@ -525,7 +525,11 @@ def apply_affine_outputs(args: argparse.Namespace, summary: dict[str, Any]) -> d
     camera_index = CAMERA_NAME_TO_INDEX.get(args.camera, None)
     if camera_index is None:
         camera_index = int(args.camera)
-    outputs = {}
+    outputs: dict[str, Any] = {}
+    wrote_any_video = False
+    videos_dir = out_dir / "videos"
+    if args.write_videos:
+        videos_dir.mkdir(parents=True, exist_ok=True)
     for render_name in ("scene_only", "insert_render"):
         src_dir = out_dir / "frames" / render_name
         if not src_dir.exists():
@@ -555,32 +559,50 @@ def apply_affine_outputs(args: argparse.Namespace, summary: dict[str, Any]) -> d
                 ],
                 check=True,
             )
-        video_path = out_dir / "videos" / f"{render_name}_affine.mp4"
-        write_video(dst_dir, video_path, args.fps)
-        outputs[f"{render_name}_affine"] = str(video_path)
+        if args.write_videos:
+            video_path = videos_dir / f"{render_name}_affine.mp4"
+            write_video(dst_dir, video_path, args.fps)
+            outputs[f"{render_name}_affine"] = str(video_path)
+            wrote_any_video = True
+        else:
+            outputs[f"{render_name}_affine"] = None
 
-    comparison_dir = out_dir / "frames/comparison_affine"
-    comparison_dir.mkdir(parents=True, exist_ok=True)
-    for old in comparison_dir.glob("*.png"):
-        old.unlink()
-    for record in summary["render"]["per_frame"]:
-        idx = int(record["output_index"])
-        name = f"{idx:06d}.png"
-        panels = []
-        for label, rel in [
-            ("original", f"frames/original_bbox/{name}"),
-            ("scene affine", f"frames/scene_only_affine/{name}"),
-            ("insert affine", f"frames/insert_render_affine/{name}"),
-            ("asset composite", f"frames/original_with_inserted_asset_bbox/{name}"),
-        ]:
-            img = cv2.imread(str(out_dir / rel), cv2.IMREAD_COLOR)
-            if img is None:
-                raise FileNotFoundError(out_dir / rel)
-            panels.append(make_panel(label, img))
-        cv2.imwrite(str(comparison_dir / name), np.concatenate(panels, axis=1))
-    comparison_video = out_dir / "videos/comparison_affine.mp4"
-    write_video(comparison_dir, comparison_video, args.fps)
-    outputs["comparison_affine"] = str(comparison_video)
+    comparison_requirements = [
+        out_dir / "frames/original_bbox",
+        out_dir / "frames/scene_only_affine",
+        out_dir / "frames/insert_render_affine",
+        out_dir / "frames/original_with_inserted_asset_bbox",
+    ]
+    if all(path.exists() for path in comparison_requirements):
+        comparison_dir = out_dir / "frames/comparison_affine"
+        comparison_dir.mkdir(parents=True, exist_ok=True)
+        for old in comparison_dir.glob("*.png"):
+            old.unlink()
+        for record in summary["render"]["per_frame"]:
+            idx = int(record["output_index"])
+            name = f"{idx:06d}.png"
+            panels = []
+            for label, rel in [
+                ("original", f"frames/original_bbox/{name}"),
+                ("scene affine", f"frames/scene_only_affine/{name}"),
+                ("insert affine", f"frames/insert_render_affine/{name}"),
+                ("asset composite", f"frames/original_with_inserted_asset_bbox/{name}"),
+            ]:
+                img = cv2.imread(str(out_dir / rel), cv2.IMREAD_COLOR)
+                if img is None:
+                    raise FileNotFoundError(out_dir / rel)
+                panels.append(make_panel(label, img))
+            cv2.imwrite(str(comparison_dir / name), np.concatenate(panels, axis=1))
+        if args.write_videos:
+            comparison_video = videos_dir / "comparison_affine.mp4"
+            write_video(comparison_dir, comparison_video, args.fps)
+            outputs["comparison_affine"] = str(comparison_video)
+            wrote_any_video = True
+        else:
+            outputs["comparison_affine"] = None
+
+    if not wrote_any_video and args.write_videos:
+        outputs.setdefault("videos_dir", str(videos_dir))
     return outputs
 
 

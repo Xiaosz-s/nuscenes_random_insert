@@ -7,7 +7,7 @@ cd "$ROOT_DIR"
 PY="${PY:-/home/yifan/miniforge3/envs/gaussian_splatting_5090/bin/python}"
 MANIFEST="${MANIFEST:-output/asset_manifest_13_665F_gs0p5x.json}"
 RENDER="${RENDER:-output/random_insert_dataset_v004_all_assets_random_grounded}"
-OUT="${OUT:-output/random_insert_v004_all_assets_random_grounded_rgb_composite_multicam}"
+OUT="${OUT:-output/random_insert_v004_all_assets_random_grounded_gs_render_multicam}"
 DATASET_ROOT="${DATASET_ROOT:-$ROOT_DIR/../00_dataset/vehicle_asset_replay/nuscenes_f050}"
 GS_PARA_DIR="${GS_PARA_DIR:-$DATASET_ROOT/gs_para}"
 SCENE_PLY="${SCENE_PLY:-$DATASET_ROOT/nusences_generalization/scene_full_f050.ply}"
@@ -21,10 +21,17 @@ PLACEMENT_ATTEMPTS="${PLACEMENT_ATTEMPTS:-64}"
 TOP_K="${TOP_K:-80}"
 MIN_INSERT_CLEARANCE="${MIN_INSERT_CLEARANCE:-2.0}"
 MAX_INSERT_BBOX_IOU="${MAX_INSERT_BBOX_IOU:-0.35}"
-BUILD_SKIP_PREVIEW_ASSETS="${BUILD_SKIP_PREVIEW_ASSETS:-0}"
-BUILD_SKIP_RENDER_SUMMARIES="${BUILD_SKIP_RENDER_SUMMARIES:-0}"
-BUILD_SKIP_README="${BUILD_SKIP_README:-0}"
-KEEP_RENDER="${KEEP_RENDER:-1}"
+FRONT_OCCLUSION_MODE="${FRONT_OCCLUSION_MODE:-ignore}"
+BUILD_SKIP_PREVIEW_ASSETS="${BUILD_SKIP_PREVIEW_ASSETS:-1}"
+BUILD_SKIP_RENDER_SUMMARIES="${BUILD_SKIP_RENDER_SUMMARIES:-1}"
+BUILD_SKIP_README="${BUILD_SKIP_README:-1}"
+FINAL_IMAGE_SUBDIR="${FINAL_IMAGE_SUBDIR:-frames/insert_render}"
+APPLY_VEHICLE_LAYER_AFFINE="${APPLY_VEHICLE_LAYER_AFFINE:-0}"
+APPLY_SCENE_AFFINE="${APPLY_SCENE_AFFINE:-0}"
+RENDER_FRAME_EXPORT_PROFILE="${RENDER_FRAME_EXPORT_PROFILE:-auto}"
+INSERT_RENDER_MODE="${INSERT_RENDER_MODE:-joint_scene_render}"
+RENDER_WRITE_VIDEOS="${RENDER_WRITE_VIDEOS:-0}"
+KEEP_RENDER="${KEEP_RENDER:-0}"
 
 CAMERAS=(
   CAM_FRONT
@@ -47,6 +54,36 @@ require_file "$PY"
 require_file "$MANIFEST"
 require_file "$SCENE_PLY"
 
+if [[ "$FINAL_IMAGE_SUBDIR" == "frames/original_with_inserted_asset_vehicle_affine" || "$FINAL_IMAGE_SUBDIR" == "frames/original_with_inserted_asset_vehicle_affine_bbox" ]]; then
+  APPLY_VEHICLE_LAYER_AFFINE=1
+fi
+
+if [[ "$RENDER_FRAME_EXPORT_PROFILE" == "auto" ]]; then
+  case "$FINAL_IMAGE_SUBDIR" in
+    frames/insert_render)
+      RENDER_FRAME_EXPORT_PROFILE="insert_render_only"
+      ;;
+    frames/original_with_inserted_asset)
+      RENDER_FRAME_EXPORT_PROFILE="composite_only"
+      ;;
+    frames/original_with_inserted_asset_vehicle_affine|frames/original_with_inserted_asset_vehicle_affine_bbox)
+      RENDER_FRAME_EXPORT_PROFILE="vehicle_layer_affine_prep"
+      ;;
+    frames/insert_render_affine)
+      RENDER_FRAME_EXPORT_PROFILE="insert_render_only"
+      APPLY_SCENE_AFFINE=1
+      ;;
+    *)
+      RENDER_FRAME_EXPORT_PROFILE="full"
+      ;;
+  esac
+fi
+
+if [[ "$APPLY_SCENE_AFFINE" == "1" && "$RENDER_FRAME_EXPORT_PROFILE" != "full" && "$RENDER_FRAME_EXPORT_PROFILE" != "insert_render_only" ]]; then
+  echo "APPLY_SCENE_AFFINE=1 requires RENDER_FRAME_EXPORT_PROFILE=full or insert_render_only" >&2
+  exit 1
+fi
+
 echo "Project:  $ROOT_DIR"
 echo "Python:   $PY"
 echo "Manifest: $MANIFEST"
@@ -54,17 +91,26 @@ echo "Dataset:  $DATASET_ROOT"
 echo "gs_para:  $GS_PARA_DIR"
 echo "Render:   $RENDER"
 echo "Output:   $OUT"
+echo "Final image source: $FINAL_IMAGE_SUBDIR"
+echo "Frame export profile: $RENDER_FRAME_EXPORT_PROFILE"
+echo "Insert render mode: $INSERT_RENDER_MODE"
 echo "Seed:     $SEED"
 echo "Target insertions: $NUM_INSERTIONS"
 echo "Min successful:    $MIN_SUCCESSFUL_INSERTIONS"
 echo "Policy:   $PLACEMENT_POLICY"
 echo "Attempts: $PLACEMENT_ATTEMPTS"
+echo "Front occlusion mode: $FRONT_OCCLUSION_MODE"
+echo "Vehicle-layer affine: $APPLY_VEHICLE_LAYER_AFFINE"
+echo "Scene affine: $APPLY_SCENE_AFFINE"
+echo "Write videos: $RENDER_WRITE_VIDEOS"
 echo "Keep render: $KEEP_RENDER"
 
 rm -rf "$RENDER" "$OUT"
 
 echo "[$(date '+%F %T')] select placement and render CAM_FRONT"
-"$PY" src/render_gs_para_insert_multi_vehicle_sequence.py \
+front_cmd=(
+  "$PY"
+  src/render_gs_para_insert_multi_vehicle_sequence.py
   --gs-para-dir "$GS_PARA_DIR" \
   --scene-ply "$SCENE_PLY" \
   --asset-manifest "$MANIFEST" \
@@ -77,20 +123,32 @@ echo "[$(date '+%F %T')] select placement and render CAM_FRONT"
   --candidate-random-top-k "$TOP_K" \
   --min-insert-clearance "$MIN_INSERT_CLEARANCE" \
   --max-insert-bbox-iou "$MAX_INSERT_BBOX_IOU" \
+  --front-occlusion-mode "$FRONT_OCCLUSION_MODE" \
   --camera CAM_FRONT \
   --max-visible-frames 40 \
   --render-frame-mode all_frames \
   --resolution-scale 1.0 \
-  --skip-scene \
   --fps "$FPS" \
+  --frame-export-profile "$RENDER_FRAME_EXPORT_PROFILE" \
+  --insert-render-mode "$INSERT_RENDER_MODE" \
   --out-dir "$RENDER/CAM_FRONT"
+)
+if [[ "$RENDER_WRITE_VIDEOS" != "1" ]]; then
+  front_cmd+=(--no-write-videos)
+fi
+if [[ "$APPLY_SCENE_AFFINE" != "1" ]]; then
+  front_cmd+=(--no-apply-affine)
+fi
+"${front_cmd[@]}"
 
 PLACEMENT="$RENDER/CAM_FRONT/placement_selection.json"
 require_file "$PLACEMENT"
 
 for cam in "${CAMERAS[@]:1}"; do
   echo "[$(date '+%F %T')] reuse placement and render $cam"
-  "$PY" src/render_gs_para_insert_multi_vehicle_sequence.py \
+  cam_cmd=(
+    "$PY"
+    src/render_gs_para_insert_multi_vehicle_sequence.py
     --gs-para-dir "$GS_PARA_DIR" \
     --scene-ply "$SCENE_PLY" \
     --asset-manifest "$MANIFEST" \
@@ -103,19 +161,38 @@ for cam in "${CAMERAS[@]:1}"; do
     --candidate-random-top-k "$TOP_K" \
     --min-insert-clearance "$MIN_INSERT_CLEARANCE" \
     --max-insert-bbox-iou "$MAX_INSERT_BBOX_IOU" \
+    --front-occlusion-mode "$FRONT_OCCLUSION_MODE" \
     --camera "$cam" \
     --max-visible-frames 40 \
     --render-frame-mode all_frames \
     --resolution-scale 1.0 \
-    --skip-scene \
     --fps "$FPS" \
+    --frame-export-profile "$RENDER_FRAME_EXPORT_PROFILE" \
+    --insert-render-mode "$INSERT_RENDER_MODE" \
     --out-dir "$RENDER/$cam"
+  )
+  if [[ "$RENDER_WRITE_VIDEOS" != "1" ]]; then
+    cam_cmd+=(--no-write-videos)
+  fi
+  if [[ "$APPLY_SCENE_AFFINE" != "1" ]]; then
+    cam_cmd+=(--no-apply-affine)
+  fi
+  "${cam_cmd[@]}"
 done
 
-echo "[$(date '+%F %T')] apply vehicle-layer affine"
-"$PY" src/apply_vehicle_layer_affine_to_multicam_outputs.py \
-  --render-root "$RENDER" \
-  --fps "$FPS"
+if [[ "$APPLY_VEHICLE_LAYER_AFFINE" == "1" ]]; then
+  echo "[$(date '+%F %T')] apply vehicle-layer affine"
+  affine_cmd=(
+    "$PY"
+    src/apply_vehicle_layer_affine_to_multicam_outputs.py
+    --render-root "$RENDER" \
+    --fps "$FPS"
+  )
+  if [[ "$RENDER_WRITE_VIDEOS" != "1" ]]; then
+    affine_cmd+=(--no-write-videos)
+  fi
+  "${affine_cmd[@]}"
+fi
 
 echo "[$(date '+%F %T')] build final multi-cam dataset"
 build_cmd=(
@@ -124,6 +201,7 @@ build_cmd=(
   --source-root "$SOURCE_ROOT"
   --render-root "$RENDER"
   --out-dir "$OUT"
+  --image-subdir "$FINAL_IMAGE_SUBDIR"
 )
 if [[ "$BUILD_SKIP_PREVIEW_ASSETS" == "1" ]]; then
   build_cmd+=(--skip-preview-assets)

@@ -44,6 +44,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cameras", nargs="+", default=DEFAULT_CAMERAS)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--fps", type=float, default=6.0)
+    parser.add_argument("--write-videos", action="store_true", default=True)
+    parser.add_argument("--no-write-videos", dest="write_videos", action="store_false")
     return parser.parse_args()
 
 
@@ -164,12 +166,15 @@ def main() -> None:
             if args.device.startswith("cuda"):
                 torch.cuda.empty_cache()
 
-        videos_dir = camera_dir / "videos"
-        videos_dir.mkdir(parents=True, exist_ok=True)
-        composite_video = videos_dir / "original_with_inserted_asset_vehicle_affine.mp4"
-        bbox_video = videos_dir / "original_with_inserted_asset_vehicle_affine_bbox.mp4"
-        write_video(composite_dir, composite_video, args.fps)
-        write_video(bbox_dir, bbox_video, args.fps)
+        composite_video = None
+        bbox_video = None
+        if args.write_videos:
+            videos_dir = camera_dir / "videos"
+            videos_dir.mkdir(parents=True, exist_ok=True)
+            composite_video = videos_dir / "original_with_inserted_asset_vehicle_affine.mp4"
+            bbox_video = videos_dir / "original_with_inserted_asset_vehicle_affine_bbox.mp4"
+            write_video(composite_dir, composite_video, args.fps)
+            write_video(bbox_dir, bbox_video, args.fps)
 
         summary["vehicle_layer_affine"] = {
             "background_affine": False,
@@ -183,8 +188,8 @@ def main() -> None:
                 "original_with_inserted_asset_vehicle_affine_bbox": str(bbox_dir),
             },
             "videos": {
-                "original_with_inserted_asset_vehicle_affine": str(composite_video),
-                "original_with_inserted_asset_vehicle_affine_bbox": str(bbox_video),
+                "original_with_inserted_asset_vehicle_affine": None if composite_video is None else str(composite_video),
+                "original_with_inserted_asset_vehicle_affine_bbox": None if bbox_video is None else str(bbox_video),
             },
         }
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
