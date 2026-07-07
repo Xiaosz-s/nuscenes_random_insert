@@ -218,10 +218,66 @@ scripts/run_random_insert_v005_rgb_sam_occlusion.sh
 
 - SAM 项目：`/home/yifan/0_test/SAM2`
 - SAM mask 轨迹缓存：`output/sam_vehicle_mask_tracks_f050`
-- 中间 composite：`output/random_insert_dataset_v005_rgb_sam_occlusion/CAM_*/frames/original_with_inserted_asset_sam_occluded`
-- 最终数据集：`output/random_insert_v005_rgb_sam_occlusion_multicam`
+- 每次运行默认新建时间戳目录：`output/YYYYmmdd_HHMMSS/`
+- 中间 composite：`output/YYYYmmdd_HHMMSS/render/CAM_*/frames/original_with_inserted_asset_sam_occluded`
+- 最终数据集：`output/YYYYmmdd_HHMMSS/dataset`
+- 如需固定目录，可显式传 `RUN_TIMESTAMP`、`RUN_ROOT`、`RENDER` 或 `OUT`
 
 这条路线保留 nuScenes 原始多相机 RGB 作为背景；`build_sam_vehicle_mask_tracks.py` 会把 SAM 分出的车辆 mask 通过 3D box 投影匹配回 `instance_token`，渲染插入资产时只在更近的原车 mask 区域抹掉插入车 alpha。不同 seed 的随机插车可以复用同一份 `SAM_MASK_ROOT`。
+
+## 插入车辆资产调色
+
+渲染脚本支持对插入车辆资产做颜色调整。入口脚本默认不再做全局变暗，基础参数都是 identity：亮度 `1.0`、曝光 `0.0`、对比度 `1.0`、饱和度 `1.0`、gamma `1.0`、RGB multiplier `1.0 1.0 1.0`。如需临时全局调整，可以显式传：
+
+```bash
+ASSET_COLOR_BRIGHTNESS=0.68 \
+ASSET_COLOR_SATURATION=0.92 \
+ASSET_COLOR_GAMMA=1.05 \
+scripts/run_random_insert_v005_rgb_sam_occlusion.sh
+```
+
+也可以直接传给 Python 渲染器：
+
+```bash
+--asset-color-brightness 0.68 \
+--asset-color-exposure 0.0 \
+--asset-color-contrast 1.0 \
+--asset-color-saturation 0.92 \
+--asset-color-gamma 1.05 \
+--asset-color-rgb-multiplier 1.0 1.0 1.0
+```
+
+用于快速可视化调参的本地网页：
+
+```bash
+python src/preview_asset_color_tuning.py \
+  --render-dir output/20260703/random_insert_dataset_v003_rgb_composite_scaled_allcams/CAM_FRONT \
+  --port 8765
+```
+
+打开 `http://127.0.0.1:8765/` 后可以拖动滑杆预览，点击 `Save JSON` 会把参数保存到对应 render 目录的 `asset_color_tuning.json`。v005 路线默认 `RENDER_FRAME_EXPORT_PROFILE=composite_with_asset_layers`，会保留 `frames/asset_only` 和 `frames/asset_alpha` 给这个预览器使用；如果改回 `composite_only`，预览器就没有可调的车辆层。
+
+如果需要直接按“具体车辆资产 + 相近颜色区域”细调，不依赖场景，用资产直调版本：
+
+```bash
+python src/preview_asset_direct_palette_tuning.py \
+  --asset-manifest output/asset_manifest_13_665F_gs0p5x.json \
+  --config output/asset_palette_tuning/asset_palette_tuning.json \
+  --port 8766
+```
+
+这个页面直接读取每个资产的 `*_mesh2splat_views/*.png`。选中某辆车后，在车身颜色上点击生成/更新一条软匹配规则，再调 `Radius`、`Softness`、`Strength` 和亮度/饱和度/RGB 等参数。规则不会把选中的区域变成统一颜色，而是对相近颜色整体做同一组变换，保留原来的明暗和颜色分布。点击 `Save` 后会保存到：
+
+```text
+output/asset_palette_tuning/asset_palette_tuning.json
+```
+
+后续复用：
+
+```bash
+ASSET_COLOR_TUNING_CONFIG=output/asset_palette_tuning/asset_palette_tuning.json \
+scripts/run_random_insert_v005_rgb_sam_occlusion.sh
+```
 
 ## 批量生成 10 个 sample
 

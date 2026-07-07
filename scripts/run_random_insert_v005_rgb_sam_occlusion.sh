@@ -6,8 +6,10 @@ cd "$ROOT_DIR"
 
 PY="${PY:-/home/yifan/miniforge3/envs/gaussian_splatting_5090/bin/python}"
 MANIFEST="${MANIFEST:-output/asset_manifest_13_665F_gs0p5x.json}"
-RENDER="${RENDER:-output/random_insert_dataset_v005_rgb_sam_occlusion}"
-OUT="${OUT:-output/random_insert_v005_rgb_sam_occlusion_multicam}"
+RUN_TIMESTAMP="${RUN_TIMESTAMP:-$(date '+%Y%m%d_%H%M%S')}"
+RUN_ROOT="${RUN_ROOT:-output/$RUN_TIMESTAMP}"
+RENDER="${RENDER:-$RUN_ROOT/render}"
+OUT="${OUT:-$RUN_ROOT/dataset}"
 DATASET_ROOT="${DATASET_ROOT:-$ROOT_DIR/../00_dataset/vehicle_asset_replay/nuscenes_f050}"
 GS_PARA_DIR="${GS_PARA_DIR:-$DATASET_ROOT/gs_para}"
 SOURCE_ROOT="${SOURCE_ROOT:-$DATASET_ROOT}"
@@ -36,8 +38,21 @@ BUILD_SKIP_PREVIEW_ASSETS="${BUILD_SKIP_PREVIEW_ASSETS:-1}"
 BUILD_SKIP_RENDER_SUMMARIES="${BUILD_SKIP_RENDER_SUMMARIES:-0}"
 BUILD_SKIP_README="${BUILD_SKIP_README:-0}"
 FINAL_IMAGE_SUBDIR="${FINAL_IMAGE_SUBDIR:-frames/original_with_inserted_asset_sam_occluded}"
+RENDER_FRAME_EXPORT_PROFILE="${RENDER_FRAME_EXPORT_PROFILE:-composite_with_asset_layers}"
 RENDER_WRITE_VIDEOS="${RENDER_WRITE_VIDEOS:-0}"
 KEEP_RENDER="${KEEP_RENDER:-1}"
+ASSET_COLOR_BRIGHTNESS="${ASSET_COLOR_BRIGHTNESS:-1.0}"
+ASSET_COLOR_EXPOSURE="${ASSET_COLOR_EXPOSURE:-0.0}"
+ASSET_COLOR_CONTRAST="${ASSET_COLOR_CONTRAST:-1.0}"
+ASSET_COLOR_SATURATION="${ASSET_COLOR_SATURATION:-1.0}"
+ASSET_COLOR_GAMMA="${ASSET_COLOR_GAMMA:-1.0}"
+ASSET_COLOR_RGB_MULTIPLIER="${ASSET_COLOR_RGB_MULTIPLIER:-1.0 1.0 1.0}"
+ASSET_COLOR_TUNING_CONFIG="${ASSET_COLOR_TUNING_CONFIG:-}"
+read -r -a ASSET_COLOR_RGB_MULTIPLIER_ARGS <<< "$ASSET_COLOR_RGB_MULTIPLIER"
+if [[ "${#ASSET_COLOR_RGB_MULTIPLIER_ARGS[@]}" -ne 3 ]]; then
+  echo "ASSET_COLOR_RGB_MULTIPLIER must contain exactly 3 values, e.g. '1.0 0.98 0.95'" >&2
+  exit 1
+fi
 
 CAMERAS=(
   CAM_FRONT
@@ -65,14 +80,19 @@ echo "Python:        $PY"
 echo "Manifest:      $MANIFEST"
 echo "Dataset:       $DATASET_ROOT"
 echo "gs_para:       $GS_PARA_DIR"
+echo "Run timestamp: $RUN_TIMESTAMP"
+echo "Run root:      $RUN_ROOT"
 echo "Render:        $RENDER"
 echo "Output:        $OUT"
 echo "SAM masks:     $SAM_MASK_ROOT"
 echo "SAM2 project:  $SAM2_PROJECT"
 echo "Final image:   $FINAL_IMAGE_SUBDIR"
+echo "Frame export:  $RENDER_FRAME_EXPORT_PROFILE"
 echo "Seed:          $SEED"
 echo "Insertions:    $NUM_INSERTIONS"
 echo "Build masks:   $BUILD_SAM_MASKS"
+echo "Asset color:   brightness=$ASSET_COLOR_BRIGHTNESS exposure=$ASSET_COLOR_EXPOSURE contrast=$ASSET_COLOR_CONTRAST saturation=$ASSET_COLOR_SATURATION gamma=$ASSET_COLOR_GAMMA rgb=(${ASSET_COLOR_RGB_MULTIPLIER_ARGS[*]})"
+echo "Palette tune:  ${ASSET_COLOR_TUNING_CONFIG:-none}"
 echo "Keep render:   $KEEP_RENDER"
 
 rm -rf "$RENDER" "$OUT"
@@ -129,13 +149,22 @@ front_cmd=(
   --render-frame-mode all_frames
   --resolution-scale 1.0
   --fps "$FPS"
-  --frame-export-profile composite_only
+  --frame-export-profile "$RENDER_FRAME_EXPORT_PROFILE"
+  --asset-color-brightness "$ASSET_COLOR_BRIGHTNESS"
+  --asset-color-exposure "$ASSET_COLOR_EXPOSURE"
+  --asset-color-contrast "$ASSET_COLOR_CONTRAST"
+  --asset-color-saturation "$ASSET_COLOR_SATURATION"
+  --asset-color-gamma "$ASSET_COLOR_GAMMA"
+  --asset-color-rgb-multiplier "${ASSET_COLOR_RGB_MULTIPLIER_ARGS[@]}"
   --skip-scene
   --no-apply-affine
   --out-dir "$RENDER/CAM_FRONT"
 )
 if [[ "$RENDER_WRITE_VIDEOS" != "1" ]]; then
   front_cmd+=(--no-write-videos)
+fi
+if [[ -n "$ASSET_COLOR_TUNING_CONFIG" ]]; then
+  front_cmd+=(--asset-color-tuning-config "$ASSET_COLOR_TUNING_CONFIG")
 fi
 "${front_cmd[@]}"
 
@@ -166,13 +195,22 @@ for cam in "${CAMERAS[@]:1}"; do
     --render-frame-mode all_frames
     --resolution-scale 1.0
     --fps "$FPS"
-    --frame-export-profile composite_only
+    --frame-export-profile "$RENDER_FRAME_EXPORT_PROFILE"
+    --asset-color-brightness "$ASSET_COLOR_BRIGHTNESS"
+    --asset-color-exposure "$ASSET_COLOR_EXPOSURE"
+    --asset-color-contrast "$ASSET_COLOR_CONTRAST"
+    --asset-color-saturation "$ASSET_COLOR_SATURATION"
+    --asset-color-gamma "$ASSET_COLOR_GAMMA"
+    --asset-color-rgb-multiplier "${ASSET_COLOR_RGB_MULTIPLIER_ARGS[@]}"
     --skip-scene
     --no-apply-affine
     --out-dir "$RENDER/$cam"
   )
   if [[ "$RENDER_WRITE_VIDEOS" != "1" ]]; then
     cam_cmd+=(--no-write-videos)
+  fi
+  if [[ -n "$ASSET_COLOR_TUNING_CONFIG" ]]; then
+    cam_cmd+=(--asset-color-tuning-config "$ASSET_COLOR_TUNING_CONFIG")
   fi
   "${cam_cmd[@]}"
 done

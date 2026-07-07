@@ -170,12 +170,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--frame-export-profile",
-        choices=("full", "insert_render_only", "composite_only", "vehicle_layer_affine_prep"),
+        choices=("full", "insert_render_only", "composite_only", "composite_with_asset_layers", "vehicle_layer_affine_prep"),
         default="full",
         help=(
             "full writes debug/comparison frames and auxiliary outputs; "
             "insert_render_only keeps only full-scene insert renders; "
             "composite_only keeps only RGB composite frames; "
+            "composite_with_asset_layers keeps RGB composite plus asset_only/asset_alpha for color tuning; "
             "vehicle_layer_affine_prep keeps only asset_only + asset_alpha for later vehicle-layer affine."
         ),
     )
@@ -192,6 +193,40 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scale-modifier", type=float, default=1.0)
     parser.add_argument("--white-background", action="store_true")
     parser.add_argument("--antialiasing", action="store_true")
+    parser.add_argument(
+        "--asset-color-brightness",
+        type=float,
+        default=1.0,
+        help="Linear multiplier for inserted vehicle asset color. Values below 1.0 darken assets.",
+    )
+    parser.add_argument(
+        "--asset-color-exposure",
+        type=float,
+        default=0.0,
+        help="Exposure adjustment in stops for inserted vehicle assets.",
+    )
+    parser.add_argument("--asset-color-contrast", type=float, default=1.0)
+    parser.add_argument("--asset-color-saturation", type=float, default=1.0)
+    parser.add_argument(
+        "--asset-color-gamma",
+        type=float,
+        default=1.0,
+        help="Gamma applied to asset DC color. Values above 1.0 darken midtones.",
+    )
+    parser.add_argument(
+        "--asset-color-rgb-multiplier",
+        type=float,
+        nargs=3,
+        default=(1.0, 1.0, 1.0),
+        metavar=("R", "G", "B"),
+        help="Per-channel multipliers for inserted vehicle assets.",
+    )
+    parser.add_argument(
+        "--asset-color-tuning-config",
+        type=Path,
+        default=None,
+        help="JSON saved by preview_asset_palette_tuning.py for per-asset soft color-region tuning.",
+    )
     parser.add_argument("--write-videos", action="store_true", default=True)
     parser.add_argument("--no-write-videos", dest="write_videos", action="store_false")
     parser.add_argument("--apply-affine", action="store_true", default=True)
@@ -323,6 +358,163 @@ def set_render_asset_scale(item: dict[str, Any], extent: np.ndarray) -> None:
     item["permanent_asset_ground_offset_m"] = ground_offset
     item["asset_scale"] = base_scale * multiplier
     item["asset_gaussian_scale"] = item["asset_scale"] * gaussian_multiplier
+
+
+SH_C0 = 0.28209479177387814
+
+
+def asset_color_adjustment_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    rgb_multiplier = tuple(float(v) for v in args.asset_color_rgb_multiplier)
+    return {
+        "brightness": float(args.asset_color_brightness),
+        "exposure": float(args.asset_color_exposure),
+        "contrast": float(args.asset_color_contrast),
+        "saturation": float(args.asset_color_saturation),
+        "gamma": float(args.asset_color_gamma),
+        "rgb_multiplier": rgb_multiplier,
+    }
+
+
+def is_identity_asset_color_adjustment(adjustment: dict[str, Any]) -> bool:
+    return (
+        abs(float(adjustment["brightness"]) - 1.0) < 1e-8
+        and abs(float(adjustment["exposure"])) < 1e-8
+        and abs(float(adjustment["contrast"]) - 1.0) < 1e-8
+        and abs(float(adjustment["saturation"]) - 1.0) < 1e-8
+        and abs(float(adjustment["gamma"]) - 1.0) < 1e-8
+        and all(abs(float(v) - 1.0) < 1e-8 for v in adjustment["rgb_multiplier"])
+    )
+
+
+def saturation_matrix_torch(saturation: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    weights = torch.tensor([0.299, 0.587, 0.114], dtype=dtype, device=device)
+    eye = torch.eye(3, dtype=dtype, device=device)
+    return eye * float(saturation) + weights.view(1, 3) * (1.0 - float(saturation))
+
+
+def apply_color_adjustment_to_rgb_tensor(rgb: torch.Tensor, adjustment: dict[str, Any]) -> torch.Tensor:
+    brightness = float(adjustment["brightness"])
+    exposure_scale = float(2.0 ** float(adjustment["exposure"]))
+    contrast = float(adjustment["contrast"])
+    saturation = float(adjustment["saturation"])
+    gamma = max(float(adjustment["gamma"]), 1e-6)
+    rgb_multiplier = torch.tensor(
+        adjustment["rgb_multiplier"],
+        dtype=rgb.dtype,
+        device=rgb.device,
+    ).view(1, 1, 3)
+
+    rgb = rgb * (brightness * exposure_scale)
+    rgb = (rgb - 0.5) * contrast + 0.5
+    gray = (rgb * torch.tensor([0.299, 0.587, 0.114], dtype=rgb.dtype, device=rgb.device).view(1, 1, 3)).sum(
+        dim=-1,
+        keepdim=True,
+    )
+    rgb = gray + (rgb - gray) * saturation
+    rgb = rgb * rgb_multiplier
+    return torch.pow(torch.clamp(rgb, 0.0, 1.0), gamma)
+
+
+def apply_color_adjustment_to_rest_tensor(features_rest: torch.Tensor, adjustment: dict[str, Any]) -> torch.Tensor:
+    if features_rest.numel() == 0:
+        return features_rest
+    brightness = float(adjustment["brightness"])
+    exposure_scale = float(2.0 ** float(adjustment["exposure"]))
+    contrast = float(adjustment["contrast"])
+    saturation = float(adjustment["saturation"])
+    rgb_multiplier = torch.tensor(
+        adjustment["rgb_multiplier"],
+        dtype=features_rest.dtype,
+        device=features_rest.device,
+    ).view(1, 1, 3)
+    matrix = saturation_matrix_torch(saturation, features_rest.device, features_rest.dtype)
+    rest = torch.matmul(features_rest, matrix.t())
+    rest = rest * (brightness * exposure_scale * contrast)
+    return rest * rgb_multiplier
+
+
+def normalize_color_adjustment(raw: dict[str, Any] | None) -> dict[str, Any]:
+    raw = raw or {}
+    rgb_multiplier = raw.get("rgb_multiplier", raw.get("rgb", (1.0, 1.0, 1.0)))
+    return {
+        "brightness": float(raw.get("brightness", 1.0)),
+        "exposure": float(raw.get("exposure", 0.0)),
+        "contrast": float(raw.get("contrast", 1.0)),
+        "saturation": float(raw.get("saturation", 1.0)),
+        "gamma": float(raw.get("gamma", 1.0)),
+        "rgb_multiplier": tuple(float(v) for v in rgb_multiplier),
+    }
+
+
+def apply_asset_palette_tuning_rules(
+    rgb: torch.Tensor,
+    features_rest: torch.Tensor,
+    tuning: dict[str, Any] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not tuning:
+        return rgb, features_rest
+    rules = tuning.get("rules", [])
+    if not rules:
+        return rgb, features_rest
+
+    match_rgb = rgb.detach()
+    rest = features_rest
+    for rule in rules:
+        if not rule.get("enabled", True):
+            continue
+        source_rgb = rule.get("source_rgb")
+        if not source_rgb or len(source_rgb) != 3:
+            continue
+        adjustment = normalize_color_adjustment(rule.get("adjustment"))
+        center = torch.tensor(source_rgb, dtype=rgb.dtype, device=rgb.device).view(1, 1, 3)
+        distance = torch.linalg.norm(match_rgb - center, dim=-1, keepdim=True)
+        radius = max(float(rule.get("radius", 0.08)), 1e-6)
+        softness = max(float(rule.get("softness", 0.08)), 1e-6)
+        strength = float(np.clip(float(rule.get("strength", 1.0)), 0.0, 1.0))
+        weight = 1.0 - torch.clamp((distance - radius) / softness, 0.0, 1.0)
+        weight = (weight * weight * (3.0 - 2.0 * weight)) * strength
+
+        adjusted_rgb = apply_color_adjustment_to_rgb_tensor(rgb, adjustment)
+        rgb = rgb * (1.0 - weight) + adjusted_rgb * weight
+        # Keep SH rest unchanged for palette rules. The DC term carries the base
+        # vehicle color, while preserving SH rest avoids large temporary tensors
+        # for multi-million-Gaussian assets and keeps view-dependent detail intact.
+    return rgb, rest
+
+
+def apply_asset_color_adjustment_to_sh(
+    features_dc: torch.Tensor,
+    features_rest: torch.Tensor,
+    adjustment: dict[str, Any] | None,
+    palette_tuning: dict[str, Any] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rgb = features_dc * SH_C0 + 0.5
+    rest = features_rest
+    if adjustment is not None and not is_identity_asset_color_adjustment(adjustment):
+        rgb = apply_color_adjustment_to_rgb_tensor(rgb, adjustment)
+        rest = apply_color_adjustment_to_rest_tensor(rest, adjustment)
+    rgb, rest = apply_asset_palette_tuning_rules(rgb, rest, palette_tuning)
+    adjusted_dc = (torch.clamp(rgb, 0.0, 1.0) - 0.5) / SH_C0
+    return adjusted_dc, rest
+
+
+def load_asset_color_tuning_config(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+    resolved = path.expanduser().resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(resolved)
+    config = json.loads(resolved.read_text(encoding="utf-8"))
+    config["_config_path"] = str(resolved)
+    return config
+
+
+def asset_palette_tuning_for_asset(config: dict[str, Any], asset_id: str) -> dict[str, Any] | None:
+    assets = config.get("assets", {})
+    tuning = assets.get(asset_id)
+    if tuning is None:
+        tuning = assets.get("*")
+    return tuning
 
 
 def build_road_corridor_records(
@@ -1052,10 +1244,18 @@ class MultiGaussianModel(nn.Module):
             rotation = np.asarray(spec["asset_rotation"], dtype=np.float64)
             translation = np.asarray(spec["asset_translation"], dtype=np.float64)
             q = matrix_to_quat_wxyz(rotation)
+            features_dc = asset_model._features_dc.detach().clone()
+            features_rest = asset_model._features_rest.detach().clone()
+            features_dc, features_rest = apply_asset_color_adjustment_to_sh(
+                features_dc,
+                features_rest,
+                spec.get("asset_color_adjustment"),
+                spec.get("asset_palette_tuning"),
+            )
 
             self.register_buffer(f"asset_{index}_xyz_centered", asset_xyz - center)
-            self.register_buffer(f"asset_{index}_features_dc", asset_model._features_dc.detach().clone())
-            self.register_buffer(f"asset_{index}_features_rest", asset_model._features_rest.detach().clone())
+            self.register_buffer(f"asset_{index}_features_dc", features_dc)
+            self.register_buffer(f"asset_{index}_features_rest", features_rest)
             self.register_buffer(f"asset_{index}_opacity_raw", asset_model._opacity.detach().clone())
             self.register_buffer(f"asset_{index}_scaling_raw", scaling_raw)
             self.register_buffer(f"asset_{index}_rotation_raw", F.normalize(asset_model._rotation.detach().clone(), dim=1))
@@ -1410,9 +1610,9 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
 
     need_insert_render = profile in {"full", "insert_render_only"}
     need_scene_only = profile == "full"
-    need_composite = profile in {"full", "composite_only"}
-    need_asset_only = profile in {"full", "vehicle_layer_affine_prep"}
-    need_asset_alpha = profile in {"full", "vehicle_layer_affine_prep"}
+    need_composite = profile in {"full", "composite_only", "composite_with_asset_layers"}
+    need_asset_only = profile in {"full", "composite_with_asset_layers", "vehicle_layer_affine_prep"}
+    need_asset_alpha = profile in {"full", "composite_with_asset_layers", "vehicle_layer_affine_prep"}
     need_original_bbox = profile == "full"
     need_composite_bbox = profile == "full"
     need_comparison = profile == "full"
@@ -1469,6 +1669,8 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
     from gaussian_renderer import GaussianModel, render
 
     loaded_assets, asset_sh_degree = load_render_assets(args, selected)
+    asset_color_adjustment = asset_color_adjustment_from_args(args)
+    asset_color_tuning_config = load_asset_color_tuning_config(args.asset_color_tuning_config)
     scene_model = None
     if not args.skip_scene:
         scene_ply = args.scene_ply.expanduser().resolve()
@@ -1493,6 +1695,8 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
             "asset_translation": asset_translation,
             "asset_scale": item["asset_scale"],
             "asset_gaussian_scale": item["asset_gaussian_scale"],
+            "asset_color_adjustment": asset_color_adjustment,
+            "asset_palette_tuning": asset_palette_tuning_for_asset(asset_color_tuning_config, asset_id),
         }
 
     joint_scene_model = None
@@ -1798,6 +2002,10 @@ def render_sequence(args: argparse.Namespace, selection: dict[str, Any], instanc
         "coordinate_assumption": coordinate_assumption,
         "num_insertions": len(selected),
         "insert_render_mode": args.insert_render_mode,
+        "asset_color_adjustment": asset_color_adjustment,
+        "asset_color_tuning_config": None
+        if not asset_color_tuning_config
+        else asset_color_tuning_config.get("_config_path"),
         "original_vehicle_occlusion_mode": args.original_vehicle_occlusion_mode,
         "original_vehicle_mask_index": None if original_vehicle_mask_index is None else str(original_vehicle_mask_index),
     }
@@ -1883,6 +2091,10 @@ def main() -> None:
         "render": render_summary,
         "render_frame_mode": args.render_frame_mode,
         "insert_render_mode": args.insert_render_mode,
+        "asset_color_adjustment": asset_color_adjustment_from_args(args),
+        "asset_color_tuning_config": None
+        if args.asset_color_tuning_config is None
+        else str(args.asset_color_tuning_config.expanduser().resolve()),
     }
     if args.apply_affine:
         summary["affine_videos"] = apply_affine_outputs(args, summary)
